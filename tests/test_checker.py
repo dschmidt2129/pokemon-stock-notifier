@@ -254,6 +254,25 @@ class TestPageCheckFlow:
         assert click_ok is True
         assert btn_info["text"] == "add to cart"
 
+    async def test_button_enabled_after_settling_is_clicked_again(self):
+        # On the first look the button is still disabled (page settling); by the time it
+        # is re-checked it is enabled. It must be clicked then, not reported as disabled.
+        handle = _clickable_handle()
+        handle.is_enabled = AsyncMock(side_effect=[True, False, True, True, True, True])
+        # Calls: selection (enabled), click test (disabled), re-selection (enabled),
+        # re-test (enabled)...
+        (btn_info, click_ok), _ = await _run_page_check(_fake_page([handle]))
+        assert click_ok is True
+        handle.click.assert_awaited_once()
+        assert btn_info["click_inconclusive"] is False
+
+    async def test_overlay_blocked_button_is_not_clicked_again(self):
+        error = PlaywrightError("<div data-floating-ui-portal> intercepts pointer events")
+        handle = _clickable_handle(click_error=error)
+        (_, click_ok), _ = await _run_page_check(_fake_page([handle]))
+        assert click_ok is False
+        handle.click.assert_awaited_once()  # an overlay is a real answer, not retried
+
     async def test_user_agent_follows_browser_version(self):
         context = MagicMock(
             add_init_script=AsyncMock(), route=AsyncMock(),

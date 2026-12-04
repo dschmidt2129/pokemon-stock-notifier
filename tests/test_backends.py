@@ -34,6 +34,13 @@ def test_slack_and_json_payloads():
     }
 
 
+@pytest.mark.parametrize("fmt, key", [("discord", "content"), ("slack", "text"), ("json", "message")])
+def test_payload_without_url_has_no_empty_link(fmt, key):
+    text = build_webhook_payload(fmt, "Title", "Details", "", "P")[key]
+    assert not text.endswith(("\n", "-- "))
+    assert "Details" in text
+
+
 def test_unknown_webhook_format_raises():
     with pytest.raises(ValueError, match="Unknown webhook format"):
         build_webhook_payload("teams", "T", "d", "u", "p")

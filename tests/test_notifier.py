@@ -163,7 +163,7 @@ async def _run_main(cfg, statuses, times, rounds, alert_error=None, alert_result
     ``statuses`` maps product URL to the list of results per round (a StockStatus, or an
     Exception instance to raise). Returns (send_alerts mock, fake checker).
     """
-    per_url = {url: iter(items) for url, items in statuses.items()}
+    per_url = {_url(key): iter(items) for key, items in statuses.items()}
 
     async def check(url, **kwargs):
         outcome = next(per_url[url])
@@ -202,9 +202,14 @@ async def _run_main(cfg, statuses, times, rounds, alert_error=None, alert_result
     return alerts, checker
 
 
-def _cfg(*urls, cooldown_minutes=1, state_file=""):
+def _url(key):
+    """A valid product URL for the short test key ``key`` ("a", "good", ...)."""
+    return f"https://www.target.com/p/{key}"
+
+
+def _cfg(*keys, cooldown_minutes=1, state_file=""):
     return {
-        "products": [{"name": f"P-{url}", "url": url} for url in urls],
+        "products": [{"name": f"P-{key}", "url": _url(key)} for key in keys],
         "stock_notification_cooldown_minutes": cooldown_minutes,
         "notify_desktop": False,
         "state_file": state_file,  # "" = don't persist (never write into the repo)
@@ -665,7 +670,7 @@ async def _test_alert(cfg, webhook_ok=True, email_ok=True):
     with patch("notifier.notify_webhook", MagicMock(return_value=webhook_ok)) as webhook, \
          patch("notifier.notify_email", MagicMock(return_value=email_ok)) as email, \
          patch("notifier.notify_desktop", MagicMock()) as desktop:
-        ok = await send_test_alert(cfg, "https://t.co/x")
+        ok = await send_test_alert(cfg)
     return ok, webhook, email, desktop
 
 
@@ -675,7 +680,23 @@ async def test_test_alert_tries_every_channel_even_when_webhook_works():
     webhook.assert_called_once()
     email.assert_called_once()  # not just a fallback: each channel is checked
     desktop.assert_called_once()
-    assert "Test alert" in webhook.call_args.args[1]["content"]
+    assert "TEST ALERT" in webhook.call_args.args[1]["content"]
+
+
+async def test_test_alert_cannot_be_mistaken_for_a_restock():
+    cfg = {
+        **TEST_CFG,
+        "email": {**TEST_CFG["email"], "body": "The {product_name} is back in stock! {url}"},
+    }
+    _, webhook, email, desktop = await _test_alert(cfg)
+    content = webhook.call_args.args[1]["content"]
+    _, title, message, *body = email.call_args.args
+    for text in (content, title, message, *body, *desktop.call_args.args):
+        assert "back in stock" not in text.lower()
+        assert "In Stock" not in text
+        assert "https://" not in text  # no product link
+    assert "nothing has come into stock" in message
+    assert body in ([], [""])  # the EMAIL_BODY template isn't used
 
 
 @pytest.mark.parametrize("webhook_ok, email_ok", [(False, True), (True, False)])
@@ -692,6 +713,39 @@ async def test_test_alert_skips_unconfigured_channels(caplog):
     email.assert_not_called()
     desktop.assert_not_called()
     assert "no webhook or email is configured" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["target.com/p/item/-/A-1", "www.target.com/p/x", "ftp://target.com/x", "https://", " https://www.target.com/p/x"],
+)
+def test_validate_config_rejects_incomplete_product_url(url):
+    with pytest.raises(ValueError, match="invalid url"):
+        validate_config({}, [{"name": "Example", "url": url}])
+
+
+def test_validate_config_warns_about_unsupported_store(caplog):
+    validate_config({}, [{"name": "Shop", "url": "https://www.bestbuy.com/site/x"}])
+    assert "isn't a supported store" in caplog.text
+    caplog.clear()
+    validate_config({}, [
+        {"name": "T", "url": "https://www.target.com/p/x"},
+        {"name": "W", "url": "https://www.walmart.com/ip/x"},
+    ])
+    assert "supported store" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "webhook_url",
+    ["discord.com/api/webhooks/1/SECRET", "https://", "https://discord.com/api/webhooks/1/SEC RET",
+     "htps://discord.com/api/webhooks/1/SECRET"],
+)
+def test_validate_config_rejects_bad_webhook_url_without_echoing_it(webhook_url):
+    products = [{"name": "Example", "url": "https://www.target.com/p/x"}]
+    with pytest.raises(ValueError, match="webhook URL") as excinfo:
+        validate_config({"webhook_url": webhook_url}, products)
+    assert "SECRET" not in str(excinfo.value)
+    assert "SEC" not in str(excinfo.value)
 
 
 def test_parse_args():

@@ -115,6 +115,10 @@ stealth = Stealth()
 
 
 _SNIPPET_LENGTH = 200
+# Click-test outcomes that may only mean the page was still settling, so the click test
+# is repeated once on the button's current state. (An out-of-stock label or a blocking
+# overlay is a real answer and is not retried.)
+_RETESTABLE_CLICK_OUTCOMES = ("hidden", "disabled", "inconclusive")
 
 
 def _snippet(text, length=_SNIPPET_LENGTH):
@@ -570,58 +574,35 @@ class Checker:
                 # can re-render the page (an "Added" state, a cart dialog), after which
                 # the button may be gone or replaced by a different one.
                 btn_info = await self._read_button_info(element_handle)
-                try:
-                    if await self._handle_indicates_out_of_stock(element_handle):
-                        logger.info("Button text indicates out-of-stock or alternative; skipping click test")
-                        click_ok = False
-                    elif not await self._handle_is_visible(element_handle):
-                        logger.info("Button is not visible; skipping click test")
-                        click_ok = False
-                    elif not await self._handle_is_enabled(element_handle):
-                        logger.info("Button is not enabled; skipping click test")
-                        click_ok = False
-                    else:
-                        await element_handle.click(timeout=3000)
-                        logger.info("Normal Playwright click succeeded — button appears enabled")
-                        click_ok = True
-                except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as e:
-                    err_text = str(e)
-                    logger.info("Normal Playwright click failed: %s", err_text)
-                    if "intercepts pointer events" in err_text or "intercepting pointer events" in err_text:
-                        # The floating UI portal overlay is Target's mechanism for blocking
-                        # the button (e.g. item sold out, not available for shipping).
-                        # The button itself has no HTML `disabled` attribute regardless of
-                        # stock state, so bypassing the overlay always produces a false
-                        # positive.  Log the portal content for diagnostics, then treat
-                        # a persistent overlay as "button unavailable".
-                        portal_info = await page.evaluate("""
-                            () => Array.from(document.querySelectorAll('[data-floating-ui-portal]'))
-                                      .map(p => ({ id: p.id, text: p.textContent.trim().substring(0, 300) }))
-                        """)
-                        logger.info("Floating UI portal(s) blocking button: %s", portal_info)
-                        logger.info("Overlay persistently intercepts button after page load — treating button as unavailable")
-                    else:
-                        # e.g. a click timeout or a detached element: this says nothing
-                        # about stock, so the result must not be reported as out of stock.
-                        click_inconclusive = True
-                        logger.info("Click failed for a reason other than overlay interception; result is inconclusive")
+                click_ok, click_outcome = await self._click_test(page, element_handle)
+
+                if not click_ok:
+                    # The click didn't succeed, so the page may still have been settling:
+                    # re-evaluate the cart control in its current state. Skipped after a
+                    # successful click, which is final; re-reading then could only lose
+                    # it or describe a different button.
+                    try:
+                        _, fresh_handle = await self._select_cart_button_handle(
+                            page, cart_selectors
+                        )
+                    except (AttributeError, PlaywrightError, RuntimeError) as select_e:
+                        logger.info("Could not re-evaluate the cart button: %s", select_e)
+                        fresh_handle = None
+                    if fresh_handle:
+                        btn_info = await self._read_button_info(fresh_handle) or btn_info
+                        if click_outcome in _RETESTABLE_CLICK_OUTCOMES:
+                            # Hidden, disabled or an inconclusive click can be the page
+                            # still settling; the button may be usable now, so test the
+                            # button as it is now rather than report the stale result.
+                            logger.info(
+                                "Button was %s on the first try; re-running the click test",
+                                click_outcome,
+                            )
+                            click_ok, click_outcome = await self._click_test(page, fresh_handle)
+                click_inconclusive = click_outcome == "inconclusive"
 
             logger.info("Button Click Check Result: %s", "Enabled" if click_ok else "Disabled or Not Found")
 
-            if element_handle and not click_ok:
-                # The click didn't succeed, so the page may still have been settling:
-                # re-evaluate the cart control in its current state. Skipped after a
-                # successful click, which is final; re-reading then could only lose it
-                # or describe a different button.
-                try:
-                    _, fresh_handle = await self._select_cart_button_handle(
-                        page, cart_selectors
-                    )
-                except (AttributeError, PlaywrightError, RuntimeError) as select_e:
-                    logger.info("Could not re-evaluate the cart button: %s", select_e)
-                    fresh_handle = None
-                if fresh_handle:
-                    btn_info = await self._read_button_info(fresh_handle) or btn_info
             if element_handle and btn_info is not None:
                 btn_info["click_inconclusive"] = click_inconclusive
         finally:
@@ -630,6 +611,50 @@ class Checker:
             except Exception:
                 logger.debug("Browser context was already closed during cleanup", exc_info=True)
         return btn_info, click_ok
+
+    async def _click_test(self, page, handle):
+        """Try clicking the add-to-cart button. Returns ``(click_ok, outcome)``.
+
+        ``outcome`` is one of "clicked", "out_of_stock_text", "hidden", "disabled",
+        "overlay" (an overlay intercepts the click: Target's way of blocking the button)
+        or "inconclusive" (the click failed for a reason that says nothing about stock).
+        """
+        try:
+            if await self._handle_indicates_out_of_stock(handle):
+                logger.info("Button text indicates out-of-stock or alternative; skipping click test")
+                return False, "out_of_stock_text"
+            if not await self._handle_is_visible(handle):
+                logger.info("Button is not visible; skipping click test")
+                return False, "hidden"
+            if not await self._handle_is_enabled(handle):
+                logger.info("Button is not enabled; skipping click test")
+                return False, "disabled"
+            await handle.click(timeout=3000)
+            logger.info("Normal Playwright click succeeded — button appears enabled")
+            return True, "clicked"
+        except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as e:
+            err_text = str(e)
+            logger.info("Normal Playwright click failed: %s", err_text)
+            if "intercepts pointer events" in err_text or "intercepting pointer events" in err_text:
+                # The floating UI portal overlay is Target's mechanism for blocking the
+                # button (e.g. item sold out, not available for shipping). The button
+                # itself has no HTML `disabled` attribute regardless of stock state, so
+                # bypassing the overlay always produces a false positive. Log the portal
+                # content for diagnostics, then treat the button as unavailable.
+                try:
+                    portal_info = await page.evaluate("""
+                        () => Array.from(document.querySelectorAll('[data-floating-ui-portal]'))
+                                  .map(p => ({ id: p.id, text: p.textContent.trim().substring(0, 300) }))
+                    """)
+                    logger.info("Floating UI portal(s) blocking button: %s", portal_info)
+                except (PlaywrightError, RuntimeError) as portal_e:
+                    logger.info("Could not read the blocking overlay: %s", portal_e)
+                logger.info("Overlay persistently intercepts button after page load — treating button as unavailable")
+                return False, "overlay"
+            # e.g. a click timeout or a detached element: this says nothing about
+            # stock, so the result must not be reported as out of stock.
+            logger.info("Click failed for a reason other than overlay interception; result is inconclusive")
+            return False, "inconclusive"
 
     async def _read_button_info(self, handle):
         """Read the button's attributes from its Playwright handle, or None if that fails.

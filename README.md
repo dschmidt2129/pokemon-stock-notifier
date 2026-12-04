@@ -75,7 +75,7 @@ explaining what to fix, instead of failing later when an alert is sent.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `products` | (required) | List of products, each a mapping with `name` and `url`. Each `url` must be unique. |
+| `products` | (required) | List of products, each a mapping with `name` and `url`. Each `url` must be unique and the full address copied from the browser (starting with `https://`). A product on a store other than Target or Walmart gets a startup warning, since its add-to-cart button won't be recognised. |
 | `interval_seconds` | `30` | Seconds to wait between rounds. A round checks every product, so the real time between checks of one product is this plus the round's duration. Very low values make blocking by the retailer more likely. |
 | `stock_notification_cooldown_minutes` | `5` | While a product stays in stock, re-send the alert after this many minutes. `0` means alert only once, when the product changes to in stock. |
 | `checker_attempt_timeout_seconds` | `45` | Hard limit for one browser check of one product. |
@@ -174,7 +174,8 @@ WEBHOOK_URL="https://discord.com/api/webhooks/..."
 **Keep the webhook URL private.** Anyone who has it can post to your channel, so it goes in
 `.env` (or a `WEBHOOK_URL` environment variable), not in `config.yml`, which is committed
 to git. If you put it in `config.yml` anyway it still works, but a warning is logged at
-startup, and a `.env` value takes precedence. Failed webhook calls are logged with the URL
+startup, and a `.env` value takes precedence. The URL is checked at startup (it must be the
+complete address starting with `https://`, with no spaces); the error never shows the URL. Failed webhook calls are logged with the URL
 masked. If the URL is ever exposed, delete the webhook in Discord and create a new one.
 
 Each alert is posted as a message with the product name, the checker's result and the
@@ -211,9 +212,11 @@ Check your Discord webhook, email and desktop notifications without waiting for 
 python notifier.py --test-alert
 ```
 
-This loads and validates the config as usual, sends one message marked as a test through
-**each** configured channel (both the webhook and email, not email only as a fallback), logs
-which ones worked, and exits. The exit code is `0` if every configured webhook/email channel
+This loads and validates the config as usual, sends one message through **each** configured
+channel (both the webhook and email, not email only as a fallback), logs which ones worked,
+and exits. The message is titled "TEST ALERT (not a restock)", says nothing has come into
+stock and links no product; your `EMAIL_BODY` template isn't used for it. So anyone else on
+`EMAIL_TO` or in the Discord channel can't mistake it for a real restock. The exit code is `0` if every configured webhook/email channel
 succeeded and `1` otherwise. Nothing is checked or saved to the state file.
 
 ## Running the tests

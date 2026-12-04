@@ -3,6 +3,7 @@ import os
 import re
 import ssl
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 
@@ -26,6 +27,8 @@ WEBHOOK_ENV_KEYS = ("WEBHOOK_URL", "WEBHOOK_FORMAT")
 # resolved against this, not the current working directory.
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_STATE_FILE = "stock_state.json"
+# Stores whose add-to-cart buttons checker.py knows how to find.
+SUPPORTED_STORE_DOMAINS = ("target.com", "walmart.com")
 # Settings that used to exist but never did anything; warned about, otherwise ignored.
 _REMOVED_KEYS = ("check_delay_seconds",)
 
@@ -244,6 +247,14 @@ def build_product_list(cfg):
     return fallback
 
 
+def _is_web_url(value):
+    """True if ``value`` is a complete http(s) address with a host and no whitespace."""
+    if not isinstance(value, str) or value != value.strip() or any(c.isspace() for c in value):
+        return False
+    parsed = urlparse(value)
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+
+
 def _is_int(value):
     # bool is a subclass of int in Python, so `true` in YAML would otherwise pass.
     return isinstance(value, int) and not isinstance(value, bool)
@@ -257,9 +268,23 @@ def validate_config(cfg, products):
     for product in products:
         if not product.get("url"):
             raise ValueError(f"Product entry missing 'url': {product}")
+        url = product["url"]
+        if not _is_web_url(url):
+            raise ValueError(
+                f"Product {product.get('name')!r} has an invalid url {url!r}: use the full "
+                "address from the browser, starting with https://"
+            )
+        host = (urlparse(url).hostname or "").lower()
+        if not any(host == domain or host.endswith("." + domain) for domain in SUPPORTED_STORE_DOMAINS):
+            logger.warning(
+                "Product %r is on %s, which isn't a supported store (%s); its add-to-cart "
+                "button probably won't be recognised, so it may never be reported in stock",
+                product.get("name"),
+                host,
+                ", ".join(SUPPORTED_STORE_DOMAINS),
+            )
         # Stock state is tracked per URL, so two entries with the same URL would
         # silently share it (one alert for both). Make the mistake visible instead.
-        url = product["url"]
         if url in seen_urls:
             raise ValueError(
                 f"Products {seen_urls[url]!r} and {product.get('name')!r} have the same url; "
@@ -312,6 +337,13 @@ def validate_config(cfg, products):
         # The value itself is never put in the message: webhook_url is a secret.
         if cfg.get(key) is not None and not isinstance(cfg[key], str):
             raise ValueError(f"{key} must be text")
+
+    if cfg.get("webhook_url") and not _is_web_url(cfg["webhook_url"]):
+        # Again without the value: even a mistyped webhook URL may contain the token.
+        raise ValueError(
+            "The webhook URL (WEBHOOK_URL in .env, or webhook_url) is not a valid web "
+            "address: it must be the full URL starting with https://, with no spaces"
+        )
 
     webhook_format = cfg.get("webhook_format")
     if webhook_format is not None and webhook_format not in WEBHOOK_FORMATS:

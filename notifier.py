@@ -237,20 +237,26 @@ def alert_channels(cfg):
     }
 
 
-TEST_ALERT_NAME = "Pokemon Stock Notifier test"
-TEST_ALERT_DETAILS = "Test alert: if you can read this, alerts reach you. Nothing is in stock."
+TEST_ALERT_NAME = "Pokemon Stock Notifier"
+TEST_ALERT_TITLE = "TEST ALERT (not a restock)"
+TEST_ALERT_DETAILS = (
+    "This is only a test of your stock alerts: nothing has come into stock. "
+    "If you can read this, alerts reach you."
+)
 
 
-async def send_test_alert(cfg, url):
+async def send_test_alert(cfg):
     """Send one test alert through *each* configured channel and report the results.
 
     Unlike a real alert, the webhook and email are both tried (not email only as a
-    fallback), so each can be checked. ``url`` is the product link put in the message.
+    fallback), so each can be checked. The message says plainly that it is a test and
+    links no product, and the EMAIL_BODY template (which says "back in stock") is not
+    used, so nobody receiving it can mistake it for a real restock.
     Returns True if every configured webhook/email channel succeeded.
     """
     channels = alert_channels(cfg)
-    title = f"{TEST_ALERT_NAME} In Stock"
-    message = f"{TEST_ALERT_DETAILS} -- {url}"
+    title = TEST_ALERT_TITLE
+    message = TEST_ALERT_DETAILS
     all_ok = True
 
     desktop_task = None
@@ -260,7 +266,7 @@ async def send_test_alert(cfg, url):
 
     if channels["webhook_url"]:
         payload = build_webhook_payload(
-            channels["webhook_format"], title, TEST_ALERT_DETAILS, url, TEST_ALERT_NAME
+            channels["webhook_format"], title, TEST_ALERT_DETAILS, "", TEST_ALERT_NAME
         )
         if await asyncio.to_thread(notify_webhook, channels["webhook_url"], payload):
             logger.info("Test alert: webhook (%s) OK", channels["webhook_format"])
@@ -272,8 +278,7 @@ async def send_test_alert(cfg, url):
 
     if channels["email_enabled"]:
         email_cfg = channels["email_cfg"]
-        body = render_email_body(email_cfg.get("body", ""), TEST_ALERT_NAME, url)
-        if await asyncio.to_thread(notify_email, email_cfg, title, message, body):
+        if await asyncio.to_thread(notify_email, email_cfg, title, message):
             logger.info("Test alert: email OK (check the inbox, and the spam folder)")
         else:
             all_ok = False
@@ -300,7 +305,7 @@ async def run_test_alert():
     products = build_product_list(cfg)
     validate_config(cfg, products)
     install_log_redaction([cfg.get("webhook_url")])
-    return await send_test_alert(cfg, products[0]["url"])
+    return await send_test_alert(cfg)
 
 
 def parse_args(argv=None):

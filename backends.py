@@ -58,17 +58,22 @@ def notify_desktop(title, message):
 
 
 def build_webhook_payload(fmt, title, details, url, product):
-    """Build the JSON body for a webhook in the given format."""
+    """Build the JSON body for a webhook in the given format. An empty ``url`` is left out."""
+
+    def lines(*parts):
+        return "\n".join(part for part in parts if part)
+
     if fmt == "discord":
         return {
-            "content": _truncate(f"**{title}**\n{details}\n{url}", _DISCORD_CONTENT_MAX),
+            "content": _truncate(lines(f"**{title}**", details, url), _DISCORD_CONTENT_MAX),
             # Never let product text trigger @everyone / @here / role pings.
             "allowed_mentions": {"parse": []},
         }
     if fmt == "slack":
-        return {"text": f"*{title}*\n{details}\n{url}"}
+        return {"text": lines(f"*{title}*", details, url)}
     if fmt == "json":
-        return {"title": title, "message": f"{details} -- {url}", "url": url, "product": product}
+        message = f"{details} -- {url}" if url else details
+        return {"title": title, "message": message, "url": url, "product": product}
     raise ValueError(f"Unknown webhook format {fmt!r}; expected one of {WEBHOOK_FORMATS}")
 
 
