@@ -1,7 +1,359 @@
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 
-from config import build_product_list, load_config, validate_config
-from notifier import render_email_body
+import asyncio
+import threading
+
+import notifier
+
+from checker import StockResult, StockStatus
+from config import build_product_list, load_config, parse_dotenv_line, validate_config
+from notifier import (
+    main,
+    next_stock_state,
+    render_email_body,
+    rotated,
+    run_round,
+    send_alerts,
+    should_alert,
+)
+
+IN, OUT, UNKNOWN, BLOCKED = (
+    StockStatus.IN_STOCK, StockStatus.OUT_OF_STOCK, StockStatus.UNKNOWN, StockStatus.BLOCKED,
+)
+
+
+# --- alert decision -------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "status, was_in_stock, last_alert, now, cooldown, expected",
+    [
+        (IN, False, 0, 100, 300, True),       # change to in stock: alert immediately
+        (IN, False, 90, 100, 300, True),      # ...even inside the cooldown
+        (IN, True, 0, 100, 300, False),       # still in stock, cooldown not over
+        (IN, True, 0, 300, 300, True),        # still in stock, cooldown over: repeat
+        (IN, True, 0, 10_000, 0, False),      # cooldown 0: never repeat
+        (OUT, False, 0, 100, 300, False),
+        (UNKNOWN, False, 0, 100, 300, False),
+        (BLOCKED, False, 0, 100, 300, False),
+    ],
+)
+def test_should_alert(status, was_in_stock, last_alert, now, cooldown, expected):
+    assert should_alert(status, was_in_stock, last_alert, now, cooldown) is expected
+
+
+@pytest.mark.parametrize(
+    "status, was_in_stock, expected",
+    [
+        (IN, False, True),
+        (OUT, True, False),
+        (UNKNOWN, True, True),   # unknown keeps the remembered state
+        (BLOCKED, False, False),
+    ],
+)
+def test_next_stock_state(status, was_in_stock, expected):
+    assert next_stock_state(status, was_in_stock) is expected
+
+
+def test_rotated_starts_at_a_different_product_each_round():
+    items = ["a", "b", "c"]
+    assert [rotated(items, n)[0] for n in range(4)] == ["a", "b", "c", "a"]
+    assert sorted(rotated(items, 5)) == items
+    assert rotated([], 3) == []
+
+
+# --- round execution -------------------------------------------------------------------
+
+async def test_run_round_cancels_and_names_unfinished_checks(caplog):
+    products = [{"name": "Fast", "url": "f"}, {"name": "Hung", "url": "h"}]
+    cancelled = []
+
+    async def check_one(product):
+        if product["name"] == "Hung":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append(product["name"])
+                raise
+        return product, "ok", None
+
+    with caplog.at_level("WARNING"):
+        results = await run_round(products, check_one, timeout=0.05)
+
+    assert results == [(products[0], "ok", None)]
+    assert cancelled == ["Hung"]
+    assert "Hung" in caplog.text and "Fast" not in caplog.text
+
+
+async def test_send_alerts_does_not_wait_for_desktop_notification():
+    release_desktop = threading.Event()
+
+    def slow_desktop(title, message):  # plyer blocks for the notification's display time
+        release_desktop.wait(5)
+
+    with patch("notifier.notify_desktop", side_effect=slow_desktop), \
+         patch("notifier.notify_webhook", MagicMock(return_value=True)) as webhook:
+        await asyncio.wait_for(
+            send_alerts(name="ETB", url="u", details="d", desktop=True, webhook_url="https://hook"),
+            timeout=2,
+        )
+    webhook.assert_called_once()  # Discord went out without waiting for the desktop popup
+    release_desktop.set()
+
+
+async def test_desktop_notifications_run_on_their_own_thread_pool():
+    thread_names = []
+    with patch("notifier.notify_desktop", side_effect=lambda t, m: thread_names.append(threading.current_thread().name)):
+        await send_alerts(name="ETB", url="u", details="d", desktop=True)
+        await asyncio.gather(*notifier._background_tasks)
+    assert thread_names and thread_names[0].startswith("desktop-notify")
+
+
+async def test_burst_of_slow_desktop_popups_does_not_delay_webhooks():
+    release = threading.Event()
+    with patch("notifier.notify_desktop", side_effect=lambda t, m: release.wait(5)), \
+         patch("notifier.notify_webhook", MagicMock(return_value=True)) as webhook:
+        # More simultaneous popups than the shared default pool usually has threads.
+        burst = 40
+        for i in range(burst):
+            await asyncio.wait_for(
+                send_alerts(name=f"P{i}", url="u", details="d", desktop=True, webhook_url="https://hook"),
+                timeout=2,
+            )
+        assert webhook.call_count == burst
+        release.set()
+    notifier._shutdown_desktop_notifications()
+
+
+async def test_shutdown_drops_queued_popups_and_allows_a_fresh_pool():
+    started = []
+    release = threading.Event()
+
+    def popup(title, message):
+        started.append(title)
+        release.wait(5)
+
+    with patch("notifier.notify_desktop", side_effect=popup):
+        for i in range(5):
+            await send_alerts(name=f"P{i}", url="u", details="d", desktop=True)
+        await asyncio.sleep(0.1)
+        notifier._shutdown_desktop_notifications()
+        release.set()
+        await asyncio.gather(*notifier._background_tasks, return_exceptions=True)
+
+    assert len(started) == 2  # the 2 in progress finished; the 3 queued were dropped
+    assert notifier._get_desktop_executor() is not None  # a later run gets a new pool
+    notifier._shutdown_desktop_notifications()
+
+
+# --- main loop ---------------------------------------------------------------------------
+
+class _StopLoop(Exception):
+    pass
+
+
+async def _run_main(cfg, statuses, times, rounds, alert_error=None):
+    """Run notifier.main() for ``rounds`` rounds with a fake checker.
+
+    ``statuses`` maps product URL to the list of results per round (a StockStatus, or an
+    Exception instance to raise). Returns (send_alerts mock, fake checker).
+    """
+    per_url = {url: iter(items) for url, items in statuses.items()}
+
+    async def check(url, **kwargs):
+        outcome = next(per_url[url])
+        if isinstance(outcome, Exception):
+            raise outcome
+        return StockResult(outcome, f"{outcome.value} details")
+
+    checker = MagicMock(check=AsyncMock(side_effect=check), aclose=AsyncMock())
+    rounds_done = 0
+
+    async def fake_sleep(seconds):
+        nonlocal rounds_done
+        rounds_done += 1
+        if rounds_done >= rounds:
+            raise _StopLoop
+
+    with patch("notifier.load_config", return_value=cfg), \
+         patch("notifier.Checker", return_value=checker), \
+         patch("notifier.install_log_redaction"), \
+         patch("notifier.send_alerts", AsyncMock(side_effect=alert_error)) as alerts, \
+         patch("notifier.time.time", side_effect=times), \
+         patch("notifier.asyncio.sleep", side_effect=fake_sleep):
+        with pytest.raises(_StopLoop):
+            await main()
+    return alerts, checker
+
+
+def _cfg(*urls, cooldown_minutes=1):
+    return {
+        "products": [{"name": f"P-{url}", "url": url} for url in urls],
+        "stock_notification_cooldown_minutes": cooldown_minutes,
+        "notify_desktop": False,
+    }
+
+
+async def test_main_alerts_on_change_cooldown_and_restock():
+    # round:  1    2    3    4    5        6    7    8
+    statuses = [OUT, IN, IN, IN, UNKNOWN, IN, OUT, IN]
+    times = [0, 100, 130, 200, 210, 215, 220, 225]
+    alerts, checker = await _run_main(_cfg("a"), {"a": statuses}, times, rounds=8)
+
+    # r2: became in stock; r3: inside the 60s cooldown; r4: cooldown over (repeat);
+    # r5: unknown keeps "in stock"; r6: still inside cooldown; r8: restock after
+    # out-of-stock alerts immediately even within the cooldown.
+    assert alerts.await_count == 3
+    checker.aclose.assert_awaited_once()
+
+
+async def test_main_cooldown_zero_alerts_only_once_per_restock():
+    alerts, _ = await _run_main(
+        _cfg("a", cooldown_minutes=0), {"a": [IN, IN, IN]}, [0, 1000, 2000], rounds=3
+    )
+    assert alerts.await_count == 1
+
+
+async def test_main_one_failing_product_does_not_stop_others():
+    alerts, _ = await _run_main(
+        _cfg("bad", "good"),
+        {"bad": [RuntimeError("boom")], "good": [IN]},
+        [0],
+        rounds=1,
+    )
+    alerts.assert_awaited_once()
+    assert alerts.await_args.kwargs["name"] == "P-good"
+
+
+async def test_main_failed_alert_does_not_stop_the_loop():
+    # Every alert raises; the loop must keep going and alert again on the next restock.
+    alerts, _ = await _run_main(
+        _cfg("a"), {"a": [IN, OUT, IN]}, [0, 1, 2], rounds=3,
+        alert_error=RuntimeError("smtp down"),
+    )
+    assert alerts.await_count == 2
+
+EMAIL_CFG = {"smtp_server": "smtp.example.com", "from": "a@x.com", "to": "b@x.com"}
+
+
+async def _send(webhook_ok, *, webhook_url="https://discord.example/hook", email_enabled=True):
+    with patch("notifier.notify_webhook", MagicMock(return_value=webhook_ok)) as webhook, \
+         patch("notifier.notify_email", MagicMock(return_value=True)) as email, \
+         patch("notifier.notify_desktop", MagicMock()):
+        await send_alerts(
+            name="ETB", url="https://t.co/x", details="Found button",
+            webhook_url=webhook_url, email_cfg=EMAIL_CFG, email_enabled=email_enabled,
+        )
+    return webhook, email
+
+
+async def test_send_alerts_uses_discord_by_default_and_skips_email_on_success():
+    webhook, email = await _send(webhook_ok=True)
+    payload = webhook.call_args.args[1]
+    assert "content" in payload  # Discord format
+    email.assert_not_called()
+
+
+async def test_send_alerts_falls_back_to_email_when_webhook_fails():
+    webhook, email = await _send(webhook_ok=False)
+    webhook.assert_called_once()
+    email.assert_called_once()
+
+
+async def test_send_alerts_emails_when_no_webhook_configured():
+    webhook, email = await _send(webhook_ok=None, webhook_url="")
+    webhook.assert_not_called()
+    email.assert_called_once()
+
+
+async def test_send_alerts_webhook_failure_without_email_does_not_raise():
+    webhook, email = await _send(webhook_ok=False, email_enabled=False)
+    email.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ("KEY=value", ("KEY", "value")),
+        ("export KEY=value", ("KEY", "value")),
+        ("EMAIL_TO=a@x.com  # me", ("EMAIL_TO", "a@x.com")),
+        ("PASSWORD=pa#ss", ("PASSWORD", "pa#ss")),
+        ('BODY="hi # there" # comment', ("BODY", "hi # there")),
+        ("QUOTED='single'", ("QUOTED", "single")),
+        ("# full comment", None),
+        ("", None),
+        ("no_equals_sign", None),
+    ],
+)
+def test_parse_dotenv_line(line, expected):
+    assert parse_dotenv_line(line) == expected
+
+
+def _write_config(tmp_path, config_extra="", env_text=""):
+    config_file = tmp_path / "config.yml"
+    env_file = tmp_path / ".env"
+    config_file.write_text(
+        "products:\n  - name: E\n    url: https://e.com\n" + config_extra, encoding="utf-8"
+    )
+    env_file.write_text(env_text, encoding="utf-8")
+    return str(config_file), str(env_file)
+
+
+def test_webhook_url_and_format_load_from_dotenv(tmp_path, monkeypatch):
+    monkeypatch.delenv("WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("WEBHOOK_FORMAT", raising=False)
+    config_file, env_file = _write_config(
+        tmp_path, 'webhook_url: ""\n', 'WEBHOOK_URL="https://discord.com/api/webhooks/1/abc"\nWEBHOOK_FORMAT=Slack\n'
+    )
+    cfg = load_config(config_file, env_file)
+    assert cfg["webhook_url"] == "https://discord.com/api/webhooks/1/abc"
+    assert cfg["webhook_format"] == "slack"
+
+
+def test_dotenv_webhook_overrides_config_yml_and_warns(tmp_path, monkeypatch, caplog):
+    monkeypatch.delenv("WEBHOOK_URL", raising=False)
+    config_file, env_file = _write_config(
+        tmp_path, 'webhook_url: "https://old.example/hook"\n', "WEBHOOK_URL=https://new.example/hook\n"
+    )
+    with caplog.at_level("WARNING"):
+        cfg = load_config(config_file, env_file)
+    assert cfg["webhook_url"] == "https://new.example/hook"
+    assert "move it to WEBHOOK_URL" in caplog.text
+    assert "old.example" not in caplog.text  # the warning never echoes the URL
+
+
+def test_environment_variable_overrides_dotenv_webhook(tmp_path, monkeypatch):
+    config_file, env_file = _write_config(tmp_path, env_text="WEBHOOK_URL=https://dotenv.example/hook\n")
+    monkeypatch.setenv("WEBHOOK_URL", "https://environment.example/hook")
+    assert load_config(config_file, env_file)["webhook_url"] == "https://environment.example/hook"
+
+
+def test_environment_variables_override_dotenv(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.yml"
+    env_file = tmp_path / ".env"
+    config_file.write_text("products:\n  - name: E\n    url: https://e.com\n", encoding="utf-8")
+    env_file.write_text("SMTP_SERVER=from-dotenv\n", encoding="utf-8")
+    monkeypatch.setenv("SMTP_SERVER", "from-environment")
+
+    cfg = load_config(str(config_file), str(env_file))
+
+    assert cfg["email"]["smtp_server"] == "from-environment"
+
+
+@pytest.mark.parametrize(
+    "key", ["interval_seconds", "browser_concurrency", "checker_attempt_timeout_seconds"]
+)
+def test_validate_config_rejects_boolean_numbers(key):
+    products = [{"name": "Example", "url": "https://example.com"}]
+    with pytest.raises(ValueError, match=key):
+        validate_config({key: True}, products)
+
+
+def test_validate_config_rejects_unknown_webhook_format():
+    products = [{"name": "Example", "url": "https://example.com"}]
+    with pytest.raises(ValueError, match="webhook_format"):
+        validate_config({"webhook_format": "teams"}, products)
 
 
 def test_render_email_body_fills_known_placeholders():

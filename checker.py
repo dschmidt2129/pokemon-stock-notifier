@@ -98,10 +98,17 @@ logger = logging.getLogger(__name__)
 stealth = Stealth()
 
 
+def _host_matches(hostname, domain):
+    return hostname == domain or hostname.endswith("." + domain)
+
+
 def _should_block_request(request):
     if request.resource_type in _BLOCKED_RESOURCE_TYPES:
         return True
-    return any(domain in request.url for domain in _BLOCKED_DOMAINS)
+    # Match on the request's host only. A substring test on the whole URL would also
+    # match a tracker domain inside a query string and abort the product page itself.
+    hostname = (urlparse(request.url).hostname or "").lower()
+    return any(_host_matches(hostname, domain) for domain in _BLOCKED_DOMAINS)
 
 
 async def _route_handler(route):
@@ -138,65 +145,123 @@ class Checker:
         self._playwright = None
         self._browser = None
         self._browser_lock = asyncio.Lock()
-        # Number of checks currently using the shared browser, and whether a restart
-        # (requested after a timeout) is waiting for them to finish.
-        self._active_checks = 0
-        self._restart_pending = False
+        # Browser lifecycle: each browser counts the checks using it. A browser that hangs
+        # or crashes is *retired*: new checks immediately get a fresh browser, and the
+        # retired one is closed when its last check finishes. A restart therefore never
+        # kills a healthy check, and never leaves new checks queued on a hung browser.
+        self._browser_users = {}  # browser -> number of checks using it
+        self._retired_browsers = {}  # retired browser -> its Playwright driver
 
-    async def _ensure_browser(self):
+    async def _launch_browser(self):
+        """Start a Playwright driver and Chromium as the shared browser. Caller holds the lock.
+
+        Both are stored only once Chromium is running. If the launch fails or is
+        cancelled (e.g. Chromium not installed, crash on start, attempt timeout), the
+        driver just started is stopped, so a failed start never leaves a process behind.
+        """
+        playwright = await async_playwright().start()
+        try:
+            browser = await self._start_chromium(playwright)
+        except BaseException:
+            await self._close_browser(None, playwright)
+            raise
+        self._playwright = playwright
+        self._browser = browser
+
+    @staticmethod
+    async def _start_chromium(playwright):
+        return await playwright.chromium.launch(
+            headless=True,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--disable-dev-shm-usage",
+                "--no-sandbox",
+                # Headless Chromium still spins up GPU/audio/background timer work by
+                # default; disabling it lowers idle CPU and RAM for the shared instance.
+                "--disable-gpu",
+                "--mute-audio",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-extensions",
+            ],
+        )
+
+    async def _acquire_browser(self):
+        """Return the shared browser (launching one if needed) and count this check as a user."""
         async with self._browser_lock:
             if self._browser is None or not self._browser.is_connected():
-                # Tear down any stale browser *and* its Playwright driver so restarts
-                # don't leak a driver process each time.
-                await self._close_browser_and_playwright()
-                self._playwright = await async_playwright().start()
-                self._browser = await self._playwright.chromium.launch(
-                    headless=True,
-                    args=[
-                        "--disable-blink-features=AutomationControlled",
-                        "--disable-dev-shm-usage",
-                        "--no-sandbox",
-                        # Headless Chromium still spins up GPU/audio/background timer work by
-                        # default; disabling it lowers idle CPU and RAM for the shared instance.
-                        "--disable-gpu",
-                        "--mute-audio",
-                        "--disable-background-timer-throttling",
-                        "--disable-backgrounding-occluded-windows",
-                        "--disable-renderer-backgrounding",
-                        "--disable-extensions",
-                    ],
-                )
-        return self._browser
+                if self._browser is not None:
+                    await self._retire_current_browser()
+                await self._launch_browser()
+            browser = self._browser
+            self._browser_users[browser] = self._browser_users.get(browser, 0) + 1
+            return browser
 
-    async def _close_browser_and_playwright(self):
-        """Close the current browser and stop its Playwright driver. Caller holds the lock."""
-        browser, self._browser = self._browser, None
-        playwright, self._playwright = self._playwright, None
+    async def _release_browser(self, browser):
+        """Stop counting one check as a user; close the browser if it is retired and now unused."""
+        async with self._browser_lock:
+            remaining = self._browser_users.get(browser, 0) - 1
+            if remaining > 0:
+                self._browser_users[browser] = remaining
+                return
+            self._browser_users.pop(browser, None)
+            if browser in self._retired_browsers:
+                playwright = self._retired_browsers.pop(browser)
+                logger.info("Closing retired browser now that its last check has finished")
+                await self._close_browser(browser, playwright)
+
+    async def _retire_current_browser(self):
+        """Take the shared browser out of service. Caller holds the lock."""
+        browser, playwright = self._browser, self._playwright
+        self._browser = None
+        self._playwright = None
+        if browser is None:
+            return
+        if self._browser_users.get(browser, 0) > 0:
+            # Still in use: close it when its last check releases it.
+            self._retired_browsers[browser] = playwright
+        else:
+            await self._close_browser(browser, playwright)
+
+    async def _retire_browser(self, browser):
+        """Retire ``browser`` if it is still the shared one (no-op if already replaced)."""
+        async with self._browser_lock:
+            if self._browser is browser:
+                logger.warning(
+                    "Taking the shared browser out of service; new checks will use a fresh one"
+                )
+                await self._retire_current_browser()
+
+    @staticmethod
+    async def _close_browser(browser, playwright, timeout=10):
+        """Close a browser and stop its Playwright driver, never hanging or raising."""
         if browser is not None:
             try:
-                await browser.close()
-            except (PlaywrightError, RuntimeError, OSError) as exc:
-                logger.warning("Failed to close browser during reset: %s", exc)
+                await asyncio.wait_for(browser.close(), timeout=timeout)
+            except (PlaywrightError, RuntimeError, OSError, asyncio.TimeoutError) as exc:
+                logger.warning("Failed to close browser: %s", exc)
         if playwright is not None:
             try:
-                await playwright.stop()
-            except (PlaywrightError, RuntimeError, OSError) as exc:
-                logger.debug("Failed to stop Playwright during reset: %s", exc)
+                await asyncio.wait_for(playwright.stop(), timeout=timeout)
+            except (PlaywrightError, RuntimeError, OSError, asyncio.TimeoutError) as exc:
+                logger.debug("Failed to stop Playwright: %s", exc)
 
-    async def _reset_browser(self, expected_browser=None):
-        """Discard a crashed browser so the next retry creates a clean instance.
-
-        When ``expected_browser`` is given, the reset only happens if that browser is
-        still the shared one. This stops a check from tearing down a browser that a
-        concurrent check has already replaced, and avoids repeated resets.
-        """
+    async def _reset_browser(self):
+        """Close the shared browser and every retired one, whatever is using them."""
         async with self._browser_lock:
-            if expected_browser is not None and self._browser is not expected_browser:
-                return
-            await self._close_browser_and_playwright()
+            targets = list(self._retired_browsers.items())
+            if self._browser is not None:
+                targets.append((self._browser, self._playwright))
+            self._browser = None
+            self._playwright = None
+            self._retired_browsers.clear()
+            self._browser_users.clear()
+        for browser, playwright in targets:
+            await self._close_browser(browser, playwright)
 
     async def aclose(self):
-        """Tear down the shared browser/Playwright instance. Call on process shutdown."""
+        """Tear down every browser/Playwright instance. Call on process shutdown."""
         await self._reset_browser()
 
     def _button_is_visible(self, button):
@@ -239,18 +304,26 @@ class Checker:
         except (AttributeError, PlaywrightError, RuntimeError):
             return False
 
-    async def _get_page_out_of_stock_term(self, page):
-        """Return a strong out-of-stock phrase from the page text, if any.
-
-        Only consulted when no add-to-cart control exists, so it uses the narrow
-        _PAGE_OUT_OF_STOCK_TERMS list rather than the button term list.
-        """
+    async def _read_page_text(self, page):
+        """Return the page's visible text (``innerText``), or None if it can't be read."""
         try:
-            page_text = await page.evaluate(
+            return await page.evaluate(
                 "() => document.body ? document.body.innerText : ''"
             )
         except (AttributeError, PlaywrightError, RuntimeError):
             return None
+
+    async def _get_page_out_of_stock_term(self, page, page_text=None):
+        """Return a strong out-of-stock phrase from the page text, if any.
+
+        Only consulted when no add-to-cart control exists, so it uses the narrow
+        _PAGE_OUT_OF_STOCK_TERMS list rather than the button term list. Pass
+        ``page_text`` when it has already been read, to avoid reading it again.
+        """
+        if page_text is None:
+            page_text = await self._read_page_text(page)
+            if page_text is None:
+                return None
 
         lowered = str(page_text or "").lower()
         matched_term = next((term for term in _PAGE_OUT_OF_STOCK_TERMS if term in lowered), None)
@@ -258,16 +331,21 @@ class Checker:
             logger.info("Page text indicates out of stock: %s", matched_term)
         return matched_term
 
-    async def _get_bot_check_signal(self, page):
+    async def _get_bot_check_signal(self, page, page_text=None):
+        """Return the bot-check phrase found in the page title/text, if any.
+
+        Pass ``page_text`` when it has already been read, to avoid reading it again.
+        """
         try:
             title = await page.title()
-            body_text = await page.evaluate(
-                "() => document.body ? document.body.innerText : ''"
-            )
         except (AttributeError, PlaywrightError, RuntimeError):
             return None
+        if page_text is None:
+            page_text = await self._read_page_text(page)
+            if page_text is None:
+                return None
 
-        combined_text = f"{title} {body_text}".lower()
+        combined_text = f"{title} {page_text}".lower()
         return next((term for term in _BOT_CHECK_TERMS if term in combined_text), None)
 
     async def _handle_is_visible(self, handle):
@@ -338,23 +416,23 @@ class Checker:
         return resp.text
 
     async def get_target_cart_button(self, url):
-        """Run one browser check, tracking it so a pending restart never kills it."""
-        self._active_checks += 1
+        """Run one browser check on the shared browser, retiring it if it hangs or crashes."""
+        browser = await self._acquire_browser()
         try:
-            return await self._run_cart_button_check(url)
+            return await self._run_cart_button_check(url, browser)
+        except asyncio.CancelledError:
+            # Cancelled by the per-attempt or per-round timeout: the browser may be hung.
+            await self._retire_browser(browser)
+            raise
+        except Exception:
+            if not browser.is_connected():
+                logger.warning("Shared Chromium browser disconnected")
+                await self._retire_browser(browser)
+            raise
         finally:
-            self._active_checks -= 1
-            await self._maybe_run_pending_restart()
+            await self._release_browser(browser)
 
-    async def _maybe_run_pending_restart(self):
-        """Restart the shared browser if one was requested and no check is using it."""
-        if self._restart_pending and self._active_checks == 0:
-            self._restart_pending = False
-            logger.info("Restarting the shared browser now that no checks are running")
-            await self._reset_browser()
-
-    async def _run_cart_button_check(self, url):
-        browser = await self._ensure_browser()
+    async def _run_cart_button_check(self, url, browser):
         cart_selectors = self._selectors_for_url(url)
         cart_selector_combined = ", ".join(cart_selectors)
         btn_info = None
@@ -438,10 +516,24 @@ class Checker:
             click_inconclusive = False
 
             if not element_handle:
+                # The first bot-check runs right after DOMContentLoaded, before a
+                # JavaScript-rendered challenge ("Robot or human?") has appeared. By now
+                # the page has had time to render, so check again: a challenge page
+                # must be reported as blocked, not as a page with no cart button.
+                # Read the page text once and share it with the out-of-stock check below.
+                page_text = await self._read_page_text(page)
+                bot_check_signal = await self._get_bot_check_signal(page, page_text)
+                if bot_check_signal:
+                    logger.warning(
+                        "Bot-check page detected after render (%s); treating result as blocked: %s",
+                        bot_check_signal,
+                        url,
+                    )
+                    return None, None
                 # With no cart control at all, a strong page-level phrase is the only
                 # remaining stock signal. Report it so the caller can classify the
                 # product as out of stock rather than unknown.
-                page_stock_term = await self._get_page_out_of_stock_term(page)
+                page_stock_term = await self._get_page_out_of_stock_term(page, page_text)
                 if page_stock_term:
                     btn_info = {"found": False, "page_stock_term": page_stock_term}
                 # Dump all button data-test attributes to help diagnose selector changes
@@ -519,11 +611,6 @@ class Checker:
                     logger.info("Button attributes extracted: data-test=%r", btn_info["data_test"])
                 except (AttributeError, PlaywrightError, RuntimeError) as attr_e:
                     logger.warning("Could not read button attributes from handle: %s", attr_e)
-        except Exception:
-            if not browser.is_connected():
-                logger.warning("Shared Chromium browser disconnected; scheduling restart")
-                await self._reset_browser(expected_browser=browser)
-            raise
         finally:
             try:
                 await context.close()
@@ -538,17 +625,13 @@ class Checker:
                 self.get_target_cart_button(url), timeout=attempt_timeout_seconds
             )
         except asyncio.TimeoutError:
-            # The browser may be hung, so restart it, but never underneath other checks
-            # that are still using it: defer until the last active check finishes.
-            self._restart_pending = True
-            if self._active_checks == 0:
-                logger.warning("Stock check timed out; restarting the shared browser")
-            else:
-                logger.warning(
-                    "Stock check timed out; browser restart deferred until %d running check(s) finish",
-                    self._active_checks,
-                )
-            await self._maybe_run_pending_restart()
+            # The cancelled check has already retired its browser (see
+            # get_target_cart_button), so the next attempt starts on a fresh one.
+            logger.warning(
+                "Stock check timed out after %ss for %s; retrying on a fresh browser",
+                attempt_timeout_seconds,
+                url,
+            )
             raise TimeoutError(
                 f"get_target_cart_button exceeded {attempt_timeout_seconds}s for {url}"
             )

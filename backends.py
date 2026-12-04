@@ -1,31 +1,192 @@
 import logging
+import re
 import smtplib
+import time
 from email.message import EmailMessage
+from urllib.parse import urlparse
 
 import requests
 
 logger = logging.getLogger(__name__)
 
 
+# Windows notification buffers (plyer's NOTIFYICONDATAW) hold 64 title and 256 message
+# characters including the terminating NUL; longer strings raise instead of truncating.
+_DESKTOP_TITLE_MAX = 63
+_DESKTOP_MESSAGE_MAX = 255
+
+WEBHOOK_FORMATS = ("discord", "slack", "json")
+_DISCORD_CONTENT_MAX = 2000
+
+
+def _truncate(text, limit):
+    text = str(text)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def notify_desktop(title, message):
     try:
         from plyer import notification
 
-        notification.notify(title=title, message=message, timeout=10)
+        notification.notify(
+            title=_truncate(title, _DESKTOP_TITLE_MAX),
+            message=_truncate(message, _DESKTOP_MESSAGE_MAX),
+            timeout=10,
+        )
     except Exception:
         logger.exception("Desktop notification failed, falling back to console")
         print(f"NOTIFICATION: {title} - {message}")
 
 
-def notify_webhook(url, payload):
+def build_webhook_payload(fmt, title, details, url, product):
+    """Build the JSON body for a webhook in the given format."""
+    if fmt == "discord":
+        return {
+            "content": _truncate(f"**{title}**\n{details}\n{url}", _DISCORD_CONTENT_MAX),
+            # Never let product text trigger @everyone / @here / role pings.
+            "allowed_mentions": {"parse": []},
+        }
+    if fmt == "slack":
+        return {"text": f"*{title}*\n{details}\n{url}"}
+    if fmt == "json":
+        return {"title": title, "message": f"{details} -- {url}", "url": url, "product": product}
+    raise ValueError(f"Unknown webhook format {fmt!r}; expected one of {WEBHOOK_FORMATS}")
+
+
+# Rate-limit handling: Discord allows only a few messages per webhook every couple of
+# seconds, so a burst of restocks hits HTTP 429. Wait as told and retry, within limits.
+_WEBHOOK_MAX_RATE_LIMIT_RETRIES = 3
+_WEBHOOK_MAX_RETRY_WAIT_SECONDS = 15.0
+_WEBHOOK_DEFAULT_RETRY_WAIT_SECONDS = 2.0
+
+
+def _retry_after_seconds(resp):
+    """Seconds to wait before retrying a 429, from Discord's JSON body or the Retry-After header."""
     try:
-        resp = requests.post(url, json=payload, timeout=10)
-        resp.raise_for_status()
-    except Exception:
-        logger.exception("Webhook notification failed")
+        body = resp.json()
+        if isinstance(body, dict) and body.get("retry_after") is not None:
+            return max(0.0, float(body["retry_after"]))
+    except (ValueError, TypeError):
+        pass
+    try:
+        return max(0.0, float(resp.headers.get("Retry-After")))
+    except (TypeError, ValueError):
+        return _WEBHOOK_DEFAULT_RETRY_WAIT_SECONDS
+
+
+def notify_webhook(url, payload):
+    """POST ``payload`` as JSON to ``url``. Return True on success, False on any failure.
+
+    HTTP 429 (rate limited) is retried after the wait the server asks for, up to
+    _WEBHOOK_MAX_RATE_LIMIT_RETRIES times. A wait longer than
+    _WEBHOOK_MAX_RETRY_WAIT_SECONDS is not worth blocking alerts for, so it counts as a
+    failure (and the caller falls back to email).
+    """
+    try:
+        for attempt in range(_WEBHOOK_MAX_RATE_LIMIT_RETRIES + 1):
+            resp = requests.post(url, json=payload, timeout=10)
+            if resp.status_code != 429:
+                resp.raise_for_status()
+                return True
+
+            wait = _retry_after_seconds(resp)
+            if attempt == _WEBHOOK_MAX_RATE_LIMIT_RETRIES or wait > _WEBHOOK_MAX_RETRY_WAIT_SECONDS:
+                logger.warning(
+                    "Webhook still rate limited after %d attempt(s) (server asked to wait %.1fs); giving up",
+                    attempt + 1,
+                    wait,
+                )
+                return False
+            logger.info(
+                "Webhook rate limited; retrying in %.1fs (attempt %d/%d)",
+                wait,
+                attempt + 1,
+                _WEBHOOK_MAX_RATE_LIMIT_RETRIES,
+            )
+            time.sleep(wait)
+    except Exception as exc:  # noqa: BLE001 - any failure falls back to email
+        # Deliberately no traceback: requests puts the full URL (including the
+        # webhook's secret token) into its error messages, so log only a redacted one.
+        logger.error(
+            "Webhook notification failed: %s: %s",
+            type(exc).__name__,
+            _redact_webhook_url(str(exc), url),
+        )
+        return False
+    return False
+
+
+def _redact_webhook_url(text, url):
+    """Remove the webhook URL, and its path (which carries the token), from ``text``."""
+    return redact_secrets(text, [url])
+
+
+# Well-known webhook URL shapes whose path carries the secret token. These are redacted
+# even when the exact configured URL isn't known (e.g. in third-party library logs).
+_WEBHOOK_TOKEN_PATTERNS = (
+    # Discord: /api/webhooks/<id>/<token>
+    (re.compile(r"(/api/webhooks/)[^\s\"'/?]+/[^\s\"'?]+"), r"\1<redacted>"),
+    # Slack: hooks.slack.com/services/<T…>/<B…>/<token>
+    (re.compile(r"(hooks\.slack\.com/services/)[^\s\"'?]+"), r"\1<redacted>"),
+)
+
+
+def redact_secrets(text, secrets=()):
+    """Mask each secret URL (and its path) plus any known webhook token pattern in ``text``."""
+    for secret in secrets:
+        if not secret:
+            continue
+        text = text.replace(secret, "<webhook URL>")
+        path = urlparse(secret).path
+        if path and path != "/":
+            text = text.replace(path, "<webhook path>")
+    for pattern, replacement in _WEBHOOK_TOKEN_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Logging filter that masks webhook URLs in messages and tracebacks.
+
+    Attach it to *handlers* (see install_log_redaction): a handler filter sees records
+    from every logger, including third-party ones such as urllib3, which logs each
+    request line (with the webhook path) at DEBUG level.
+    """
+
+    _formatter = logging.Formatter()
+
+    def __init__(self, secrets=()):
+        super().__init__()
+        self.secrets = [s for s in secrets if s]
+
+    def filter(self, record):
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001 - a bad log call must not break logging
+            return True
+        redacted = redact_secrets(message, self.secrets)
+        if redacted != message:
+            record.msg = redacted
+            record.args = None
+        if record.exc_info and not record.exc_text:
+            # Pre-render the traceback so its exception text is redacted too; the
+            # handler's formatter uses exc_text as-is when it is already set.
+            record.exc_text = redact_secrets(
+                self._formatter.formatException(record.exc_info), self.secrets
+            )
+        return True
+
+
+def install_log_redaction(secrets=()):
+    """Add a SecretRedactingFilter to every root-logger handler. Returns the filter."""
+    redaction_filter = SecretRedactingFilter(secrets)
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(redaction_filter)
+    return redaction_filter
 
 
 def notify_email(email_cfg, title, message, body=""):
+    """Send the alert email. Return True if it was sent, False otherwise."""
     try:
         smtp_server = email_cfg.get("smtp_server")
         smtp_port = int(email_cfg.get("smtp_port", 587))
@@ -39,7 +200,7 @@ def notify_email(email_cfg, title, message, body=""):
 
         if not smtp_server or not from_addr or not to_addrs:
             logger.warning("Email notification skipped because email config is incomplete")
-            return
+            return False
 
         if isinstance(to_addrs, str):
             to_addrs = [addr.strip() for addr in to_addrs.split(",") if addr.strip()]
@@ -69,3 +230,5 @@ def notify_email(email_cfg, title, message, body=""):
         logger.info("Email notification sent to %s", to_addrs)
     except Exception:
         logger.exception("Email notification failed")
+        return False
+    return True

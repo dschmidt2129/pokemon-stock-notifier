@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import requests
 
-from checker import Checker, StockStatus
+from checker import Checker, PlaywrightError, StockStatus, _should_block_request
 
 URL = "https://www.target.com/p/some-product/-/A-12345"
 
@@ -136,6 +136,162 @@ class TestWalmartSupport:
 
         assert await Checker()._get_bot_check_signal(page) == "robot or human"
 
+    async def test_page_text_read_once_is_shared_between_checks(self):
+        page = MagicMock()
+        page.title = AsyncMock(return_value="Product")
+        page.evaluate = AsyncMock(return_value="This item is sold out")
+        checker = Checker()
+
+        page_text = await checker._read_page_text(page)
+        assert await checker._get_bot_check_signal(page, page_text) is None
+        assert await checker._get_page_out_of_stock_term(page, page_text) == "sold out"
+
+        page.evaluate.assert_awaited_once()
+
+
+TARGET_SHIPPING = 'button[data-test="shippingButton"]'
+
+
+def _clickable_handle(text="Add to cart", click_error=None, attribute_error=None):
+    handle = _handle(text)
+    handle.click = AsyncMock(side_effect=click_error)
+    if attribute_error is not None:
+        handle.get_attribute = AsyncMock(side_effect=attribute_error)
+    return handle
+
+
+def _fake_page(handles=(), page_texts=("Product page",), title="Product"):
+    """A fake Playwright page. ``page_texts`` are returned by successive innerText reads
+    (the last one repeats), so a page can 'change' between the first and later reads."""
+    page = MagicMock()
+    page.goto = AsyncMock()
+    page.title = AsyncMock(return_value=title)
+    texts = list(page_texts)
+
+    def evaluate(script):
+        if "innerText" in script:
+            return texts.pop(0) if len(texts) > 1 else texts[0]
+        if "data-floating-ui-portal" in script and "join" in script:
+            return ""  # no Target bot-check overlay
+        return []  # diagnostics: portal info / button data-test dump
+
+    page.evaluate = AsyncMock(side_effect=evaluate)
+    page.wait_for_selector = AsyncMock()
+    page.wait_for_load_state = AsyncMock()
+    page.query_selector_all = AsyncMock(
+        side_effect=lambda selector: list(handles) if selector == TARGET_SHIPPING else []
+    )
+    return page
+
+
+async def _run_page_check(page):
+    """Run the real browser-check flow against ``page``; return (result, context)."""
+    context = MagicMock(
+        add_init_script=AsyncMock(),
+        route=AsyncMock(),
+        new_page=AsyncMock(return_value=page),
+        close=AsyncMock(),
+    )
+    browser = MagicMock(new_context=AsyncMock(return_value=context))
+    with patch("checker.stealth", MagicMock(apply_stealth_async=AsyncMock())):
+        result = await Checker()._run_cart_button_check(URL, browser)
+    return result, context
+
+
+class TestPageCheckFlow:
+    async def test_clickable_button_is_reported_with_click_ok(self):
+        (btn_info, click_ok), context = await _run_page_check(_fake_page([_clickable_handle()]))
+        assert click_ok is True
+        assert btn_info["text"] == "add to cart"
+        assert btn_info["click_inconclusive"] is False
+        context.close.assert_awaited_once()
+
+    async def test_overlay_intercepting_click_means_unavailable(self):
+        error = PlaywrightError("<div data-floating-ui-portal> intercepts pointer events")
+        (btn_info, click_ok), _ = await _run_page_check(_fake_page([_clickable_handle(click_error=error)]))
+        assert click_ok is False
+        assert btn_info["click_inconclusive"] is False
+
+    async def test_unrelated_click_failure_is_inconclusive(self):
+        error = PlaywrightError("Timeout 3000ms exceeded")
+        (btn_info, click_ok), _ = await _run_page_check(_fake_page([_clickable_handle(click_error=error)]))
+        assert click_ok is False
+        assert btn_info["click_inconclusive"] is True
+
+    async def test_attribute_read_failure_is_caught_not_retried(self):
+        handle = _clickable_handle(attribute_error=PlaywrightError("Element is not attached to the DOM"))
+        (btn_info, click_ok), context = await _run_page_check(_fake_page([handle]))
+        assert btn_info is None
+        assert click_ok is True
+        context.close.assert_awaited_once()
+
+    async def test_challenge_rendered_after_load_is_blocked(self):
+        page = _fake_page([], page_texts=["Loading...", "Robot or human? Please verify you are human"])
+        page.wait_for_selector = AsyncMock(side_effect=PlaywrightError("Timeout 10000ms exceeded"))
+        result, _ = await _run_page_check(page)
+        assert result == (None, None)
+
+    async def test_no_button_and_sold_out_text_reports_page_term(self):
+        page = _fake_page([], page_texts=["Loading...", "Sorry, this item is sold out"])
+        page.wait_for_selector = AsyncMock(side_effect=PlaywrightError("Timeout 10000ms exceeded"))
+        (btn_info, click_ok), _ = await _run_page_check(page)
+        assert btn_info == {"found": False, "page_stock_term": "sold out"}
+        assert click_ok is False
+
+    async def test_context_closed_even_when_navigation_fails(self):
+        page = _fake_page()
+        page.goto = AsyncMock(side_effect=PlaywrightError("net::ERR_NAME_NOT_RESOLVED"))
+        with pytest.raises(PlaywrightError):
+            await _run_page_check(page)
+
+
+class TestErrorPathHelpers:
+    async def test_handle_helpers_return_false_on_playwright_errors(self):
+        handle = MagicMock()
+        handle.is_visible = AsyncMock(side_effect=PlaywrightError("detached"))
+        handle.is_enabled = AsyncMock(side_effect=PlaywrightError("detached"))
+        handle.inner_text = AsyncMock(side_effect=PlaywrightError("detached"))
+        checker = Checker()
+        assert await checker._handle_is_visible(handle) is False
+        assert await checker._handle_is_enabled(handle) is False
+        assert await checker._handle_indicates_out_of_stock(handle) is False
+
+    async def test_page_text_and_bot_check_return_none_on_playwright_errors(self):
+        page = MagicMock()
+        page.evaluate = AsyncMock(side_effect=PlaywrightError("Target page closed"))
+        page.title = AsyncMock(side_effect=PlaywrightError("Target page closed"))
+        checker = Checker()
+        assert await checker._read_page_text(page) is None
+        assert await checker._get_page_out_of_stock_term(page) is None
+        assert await checker._get_bot_check_signal(page) is None
+
+
+class TestRequestBlocking:
+    @staticmethod
+    def _request(url, resource_type="document"):
+        return MagicMock(url=url, resource_type=resource_type)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://www.google-analytics.com/collect?v=1",
+            "https://connect.facebook.net/en_US/fbevents.js",
+            "https://bam.nr-data.net/1/abc",
+        ],
+    )
+    def test_blocks_tracker_hosts(self, url):
+        assert _should_block_request(self._request(url, "script")) is True
+
+    def test_does_not_block_page_whose_query_mentions_tracker_domain(self):
+        url = "https://www.target.com/p/item/-/A-123?ref=newrelic.com&src=clarity.ms"
+        assert _should_block_request(self._request(url)) is False
+
+    def test_does_not_block_lookalike_host(self):
+        assert _should_block_request(self._request("https://notclarity.ms/x", "script")) is False
+
+    def test_blocks_heavy_resource_types(self):
+        assert _should_block_request(self._request("https://www.target.com/a.png", "image")) is True
+
 
 class TestFetch:
     def test_returns_text_on_success(self):
@@ -261,45 +417,123 @@ class TestCheck:
         assert result.status is StockStatus.UNKNOWN
 
 
+def _fake_browser(connected=True):
+    browser = MagicMock()
+    browser.is_connected = MagicMock(return_value=connected)
+    browser.close = AsyncMock()
+    return browser
+
+
+def _checker_with_fake_launches():
+    """A Checker whose _launch_browser hands out fresh fake browsers; returns (checker, launched)."""
+    checker = Checker()
+    launched = []
+
+    async def launch():
+        browser = _fake_browser()
+        playwright = MagicMock(stop=AsyncMock())
+        checker._browser, checker._playwright = browser, playwright
+        launched.append(browser)
+
+    checker._launch_browser = launch
+    return checker, launched
+
+
 class TestBrowserRecovery:
-    async def test_timeout_resets_shared_browser(self):
+    async def test_timeout_raises_builtin_timeout_error(self):
         checker = Checker()
         checker.get_target_cart_button = AsyncMock(side_effect=asyncio.TimeoutError)
-        checker._reset_browser = AsyncMock()
-
-        with pytest.raises(TimeoutError):
+        with pytest.raises(TimeoutError, match="exceeded 1s"):
             await checker._get_target_cart_button_with_timeout(URL, 1)
 
-        checker._reset_browser.assert_awaited_once()
+    async def test_hung_check_retires_browser_without_killing_sibling(self):
+        checker, launched = _checker_with_fake_launches()
+        sibling_may_finish = asyncio.Event()
 
-    async def test_timeout_defers_reset_while_other_checks_run(self):
-        checker = Checker()
-        checker.get_target_cart_button = AsyncMock(side_effect=asyncio.TimeoutError)
-        checker._reset_browser = AsyncMock()
-        checker._active_checks = 1  # a sibling check is still using the browser
+        async def run(url, browser):
+            if url == "hang":
+                await asyncio.Event().wait()  # never completes
+            await sibling_may_finish.wait()
+            return _button(), True
 
+        checker._run_cart_button_check = run
+
+        sibling = asyncio.create_task(checker.get_target_cart_button("sibling"))
+        await asyncio.sleep(0)
         with pytest.raises(TimeoutError):
-            await checker._get_target_cart_button_with_timeout(URL, 1)
+            await checker._get_target_cart_button_with_timeout("hang", 0.05)
 
-        checker._reset_browser.assert_not_awaited()
-        assert checker._restart_pending is True
+        hung_browser = launched[0]
+        # Retired, but not closed while the sibling is still using it.
+        assert checker._browser is None
+        hung_browser.close.assert_not_awaited()
 
-        # When the sibling finishes, the deferred restart runs.
-        checker._active_checks = 0
-        await checker._maybe_run_pending_restart()
-        checker._reset_browser.assert_awaited_once()
-        assert checker._restart_pending is False
+        # A new check gets a fresh browser immediately, without waiting for the sibling.
+        sibling_may_finish.set()
+        await checker.get_target_cart_button("next")
+        assert len(launched) == 2
 
-    async def test_finished_check_triggers_pending_restart(self):
-        checker = Checker()
+        # The sibling completes normally, then the retired browser is closed.
+        assert await sibling == (_button(), True)
+        hung_browser.close.assert_awaited_once()
+        launched[1].close.assert_not_awaited()
+        assert checker._retired_browsers == {}
+
+    async def test_unused_disconnected_browser_is_replaced_and_closed(self):
+        checker, launched = _checker_with_fake_launches()
         checker._run_cart_button_check = AsyncMock(return_value=(_button(), True))
-        checker._reset_browser = AsyncMock()
-        checker._restart_pending = True
+        await checker.get_target_cart_button(URL)
+        launched[0].is_connected.return_value = False
 
         await checker.get_target_cart_button(URL)
 
-        checker._reset_browser.assert_awaited_once()
-        assert checker._active_checks == 0
+        assert len(launched) == 2
+        launched[0].close.assert_awaited_once()
+
+    @pytest.mark.parametrize("launch_error", [RuntimeError("Executable doesn't exist"), asyncio.CancelledError()])
+    async def test_failed_launch_stops_the_playwright_driver(self, launch_error):
+        driver = MagicMock(stop=AsyncMock())
+        driver.chromium.launch = AsyncMock(side_effect=launch_error)
+        starter = MagicMock(start=AsyncMock(return_value=driver))
+        checker = Checker()
+
+        with patch("checker.async_playwright", return_value=starter):
+            with pytest.raises(type(launch_error)):
+                await checker._acquire_browser()
+
+        driver.stop.assert_awaited_once()
+        assert checker._playwright is None and checker._browser is None
+
+    async def test_repeated_failed_launches_leave_no_driver_running(self):
+        drivers = []
+
+        async def start():
+            driver = MagicMock(stop=AsyncMock())
+            driver.chromium.launch = AsyncMock(side_effect=RuntimeError("Executable doesn't exist"))
+            drivers.append(driver)
+            return driver
+
+        checker = Checker()
+        with patch("checker.async_playwright", return_value=MagicMock(start=start)):
+            for _ in range(3):
+                with pytest.raises(RuntimeError):
+                    await checker._acquire_browser()
+
+        assert len(drivers) == 3
+        for driver in drivers:
+            driver.stop.assert_awaited_once()
+
+    async def test_aclose_closes_current_and_retired_browsers(self):
+        checker = Checker()
+        current, retired = _fake_browser(), _fake_browser()
+        checker._browser, checker._playwright = current, MagicMock(stop=AsyncMock())
+        checker._retired_browsers = {retired: MagicMock(stop=AsyncMock())}
+
+        await checker.aclose()
+
+        current.close.assert_awaited_once()
+        retired.close.assert_awaited_once()
+        assert checker._browser is None and checker._retired_browsers == {}
 
     async def test_aclose_resets_shared_browser(self):
         checker = Checker()

@@ -2,8 +2,15 @@ import asyncio
 import logging
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 
-from backends import notify_desktop, notify_email, notify_webhook
+from backends import (
+    build_webhook_payload,
+    install_log_redaction,
+    notify_desktop,
+    notify_email,
+    notify_webhook,
+)
 from checker import Checker, StockStatus
 from config import build_product_list, load_config, validate_config
 
@@ -35,12 +42,156 @@ def render_email_body(template, product_name, url):
         return template
 
 
+async def send_alerts(
+    *,
+    name,
+    url,
+    details,
+    desktop=False,
+    webhook_url="",
+    webhook_format="discord",
+    email_cfg=None,
+    email_enabled=False,
+):
+    """Send the in-stock alert for one product.
+
+    The webhook (Discord by default) is the primary remote channel; email is the
+    fallback, sent only if the webhook fails, or if no webhook is configured.
+
+    The desktop notification is started in the background and *not* awaited: plyer
+    holds its thread for the notification's 10-second display time, and waiting for it
+    would delay every following product's Discord/email alert by 10 seconds.
+    """
+    title = f"{name} In Stock"
+    message = f"{details} -- {url}"
+    if desktop:
+        _start_background(
+            asyncio.get_running_loop().run_in_executor(
+                _get_desktop_executor(), notify_desktop, title, message
+            )
+        )
+
+    if webhook_url:
+        payload = build_webhook_payload(webhook_format, title, details, url, name)
+        if await asyncio.to_thread(notify_webhook, webhook_url, payload):
+            return
+        if not email_enabled:
+            logger.error(
+                "Webhook failed for %s and no email is configured; the remote alert was not delivered",
+                name,
+            )
+            return
+        logger.warning("Webhook failed for %s; sending the alert by email instead", name)
+
+    if email_enabled:
+        body = render_email_body((email_cfg or {}).get("body", ""), name, url)
+        await asyncio.to_thread(notify_email, email_cfg, title, message, body)
+
+
+# Desktop notifications get their own small thread pool. plyer holds a thread for the
+# notification's 10-second display time; on the shared default pool (which webhook and
+# email sends also use, via asyncio.to_thread) a burst of restocks could occupy every
+# thread and delay the Discord/email alerts. Here, extra popups just queue up.
+# Created on first use and discarded at shutdown, so a later run gets a fresh pool.
+_desktop_executor = None
+
+
+def _get_desktop_executor():
+    global _desktop_executor
+    if _desktop_executor is None:
+        _desktop_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="desktop-notify")
+    return _desktop_executor
+
+# Strong references to fire-and-forget tasks: the event loop only keeps weak ones, so an
+# unreferenced task could be garbage-collected before it finishes.
+_background_tasks = set()
+
+
+def _start_background(awaitable):
+    task = asyncio.ensure_future(awaitable)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
+def _shutdown_desktop_notifications():
+    """Drop queued desktop popups so they can't hold up exit (one in progress finishes)."""
+    global _desktop_executor
+    if _desktop_executor is not None:
+        _desktop_executor.shutdown(wait=False, cancel_futures=True)
+        _desktop_executor = None
+
+
+def should_alert(status, was_in_stock, last_alert_time, now, cooldown_seconds):
+    """Decide whether a check result should trigger an alert.
+
+    Alert when a product becomes in stock, and again while it stays in stock once the
+    cooldown has passed. A cooldown of 0 means alert only on the change to in stock.
+    """
+    if status is not StockStatus.IN_STOCK:
+        return False
+    if not was_in_stock:
+        return True
+    return bool(cooldown_seconds) and now - last_alert_time >= cooldown_seconds
+
+
+def next_stock_state(status, was_in_stock):
+    """Remembered in-stock state after a result: unknown/blocked results keep the old state."""
+    if status in (StockStatus.IN_STOCK, StockStatus.OUT_OF_STOCK):
+        return status is StockStatus.IN_STOCK
+    return was_in_stock
+
+
+def rotated(items, round_number):
+    """``items`` rotated to start at ``round_number``, so a different item goes first each round.
+
+    The semaphore admits checks in creation order, so without rotation the same tail
+    products would be the ones cancelled every time a round runs out of time.
+    """
+    if not items:
+        return []
+    offset = round_number % len(items)
+    return items[offset:] + items[:offset]
+
+
+async def run_round(products, check_one, timeout):
+    """Run ``check_one(product)`` for every product concurrently, capped at ``timeout`` seconds.
+
+    Returns the results of the checks that finished, in ``products`` order. Checks still
+    running at the timeout are cancelled and logged by product name. ``check_one`` must
+    not raise (wrap failures into its return value).
+    """
+    tasks = [asyncio.create_task(check_one(product)) for product in products]
+    try:
+        done, pending = await asyncio.wait(tasks, timeout=timeout)
+        if pending:
+            names = [product["name"] for product, task in zip(products, tasks) if task in pending]
+            logger.warning(
+                "Round timed out after %ss; cancelling %d unfinished check(s): %s",
+                timeout,
+                len(names),
+                ", ".join(names),
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        return [task.result() for task in tasks if task in done]
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+
 async def main():
     cfg = load_config()
     products = build_product_list(cfg)
     validate_config(cfg, products)
     interval = cfg.get("interval_seconds", 30)
     webhook = cfg.get("webhook_url")
+    # Mask the webhook URL in every log line from here on, including third-party
+    # library logs (urllib3 logs request paths at DEBUG level) and tracebacks.
+    install_log_redaction([webhook])
+    webhook_format = cfg.get("webhook_format") or "discord"
     desktop = cfg.get("notify_desktop", True)
     email_cfg = cfg.get("email") or {}
     email_enabled = bool(email_cfg and any(email_cfg.get(k) for k in ("smtp_server", "from", "to")))
@@ -88,82 +239,54 @@ async def main():
 
     try:
         while True:
-            # Cap each round so a hung check cannot block the loop forever. Unlike threads,
-            # asyncio tasks can be cancelled cleanly at their next await point on timeout.
-            # Rotate the start position each round: the semaphore admits tasks in creation
-            # order, so without rotation the same tail products would be the ones cancelled
-            # every time a round runs long.
-            offset = round_number % len(products)
+            # Cap each round so a hung check cannot block the loop forever, and rotate
+            # the order so the same products aren't always the ones cut off.
+            results = await run_round(
+                rotated(products, round_number), _check, per_round_timeout
+            )
             round_number += 1
-            ordered = products[offset:] + products[:offset]
-            tasks = [asyncio.create_task(_check(p)) for p in ordered]
-            try:
-                done, pending = await asyncio.wait(tasks, timeout=per_round_timeout)
-                if pending:
-                    logger.warning(
-                        "Round timed out after %ss — %s product check(s) still running; cancelling them",
-                        per_round_timeout,
-                        len(pending),
-                    )
-                    for task in pending:
-                        task.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
 
-                for task in done:
-                    product, result, exc = task.result()
-                    url = product["url"]
-                    name = product["name"]
+            for product, result, exc in results:
+                url = product["url"]
+                name = product["name"]
 
-                    if exc is not None:
-                        logger.error("Error checking %s: %s", name, exc, exc_info=exc)
-                        continue
+                if exc is not None:
+                    logger.error("Error checking %s: %s", name, exc, exc_info=exc)
+                    continue
 
-                    logger.info(
-                        "checking stock for item: %s url=%s - status=%s, details=%s",
-                        name,
-                        url,
-                        result.status.value,
-                        result.details,
-                    )
-                    now = time.time()
+                logger.info(
+                    "checking stock for item: %s url=%s - status=%s, details=%s",
+                    name,
+                    url,
+                    result.status.value,
+                    result.details,
+                )
+                now = time.time()
 
-                    should_notify = False
-                    if result.status is StockStatus.IN_STOCK and (
-                        not last_in_stock[url]
-                        or cooldown_seconds
-                        and now - last_notification_time[url] >= cooldown_seconds
-                    ):
-                        should_notify = True
+                if should_alert(
+                    result.status, last_in_stock[url], last_notification_time[url], now, cooldown_seconds
+                ):
+                    logger.info("In stock! %s", name)
+                    try:
+                        await send_alerts(
+                            name=name,
+                            url=url,
+                            details=result.details,
+                            desktop=desktop,
+                            webhook_url=webhook,
+                            webhook_format=webhook_format,
+                            email_cfg=email_cfg,
+                            email_enabled=email_enabled,
+                        )
+                    except Exception:  # noqa: BLE001 - one failed alert must not stop the loop
+                        logger.exception("Sending notifications failed for %s", name)
+                    last_notification_time[url] = now
 
-                    if should_notify:
-                        title = f"{name} In Stock"
-                        message = f"{result.details} -- {url}"
-                        logger.info("In stock! %s", title)
-                        try:
-                            if desktop:
-                                await asyncio.to_thread(notify_desktop, title, message)
-                            if webhook:
-                                await asyncio.to_thread(
-                                    notify_webhook,
-                                    webhook,
-                                    {"title": title, "message": message, "url": url, "product": name},
-                                )
-                            if email_enabled:
-                                body = render_email_body(email_cfg.get("body", ""), name, url)
-                                await asyncio.to_thread(notify_email, email_cfg, title, message, body)
-                        except Exception:  # noqa: BLE001 - one failed alert must not stop the loop
-                            logger.exception("Sending notifications failed for %s", name)
-                        last_notification_time[url] = now
-
-                    if result.status in (StockStatus.IN_STOCK, StockStatus.OUT_OF_STOCK):
-                        last_in_stock[url] = result.status is StockStatus.IN_STOCK
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
+                last_in_stock[url] = next_stock_state(result.status, last_in_stock[url])
 
             await asyncio.sleep(interval)
     finally:
+        _shutdown_desktop_notifications()
         await checker.aclose()
 
 

@@ -50,5 +50,6 @@ products:
 interval_seconds: 1
 check_delay_seconds: 0
 notify_desktop: true
-webhook_url: ""  # URL that accepts a generic JSON POST (see README); Discord/Slack webhooks reject this payload
+webhook_url: ""  # keep empty: set WEBHOOK_URL in the git-ignored .env file (see README)
+webhook_format: discord  # discord (default), slack, or json
 user_agent: ""  # optional custom User-Agent header

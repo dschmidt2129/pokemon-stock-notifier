@@ -1,7 +1,11 @@
+import logging
 import os
+import re
 from pathlib import Path
 
 import yaml
+
+from backends import WEBHOOK_FORMATS
 
 EMAIL_ENV_KEYS = (
     "SMTP_SERVER",
@@ -15,6 +19,9 @@ EMAIL_ENV_KEYS = (
     "EMAIL_USE_TLS",
     "EMAIL_USE_SSL",
 )
+WEBHOOK_ENV_KEYS = ("WEBHOOK_URL", "WEBHOOK_FORMAT")
+
+logger = logging.getLogger(__name__)
 
 
 def parse_env_bool(value):
@@ -28,7 +35,43 @@ def parse_env_bool(value):
     return None
 
 
-def load_dotenv(path=".env"):  # pragma: no cover
+_INLINE_COMMENT = re.compile(r"\s#")
+
+
+def parse_dotenv_line(line):
+    """Parse one .env line into ``(key, value)``, or return None for blanks/comments.
+
+    Supports an optional ``export`` prefix, single- or double-quoted values (anything
+    after the closing quote, such as a comment, is ignored), and inline comments on
+    unquoted values. An inline comment must be preceded by whitespace, so a ``#``
+    inside a value (e.g. a password like ``pa#ss``) is kept.
+    """
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    if line.startswith("export ") or line.startswith("export\t"):
+        line = line[len("export"):].lstrip()
+    if "=" not in line:
+        return None
+    key, value = line.split("=", 1)
+    key = key.strip()
+    value = value.strip()
+    if not key:
+        return None
+
+    if value[:1] in ('"', "'"):
+        closing = value.find(value[0], 1)
+        if closing != -1:
+            return key, value[1:closing]
+        return key, value  # unbalanced quote: keep the raw value
+
+    comment = _INLINE_COMMENT.search(value)
+    if comment:
+        value = value[: comment.start()].rstrip()
+    return key, value
+
+
+def load_dotenv(path=".env"):
     env_path = Path(path)
     if not env_path.is_file():
         return {}
@@ -36,26 +79,19 @@ def load_dotenv(path=".env"):  # pragma: no cover
     env = {}
     with env_path.open("r", encoding="utf-8") as f:
         for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip()
-            if (value.startswith('"') and value.endswith('"')) or (
-                value.startswith("'") and value.endswith("'")
-            ):
-                value = value[1:-1]
-            env[key] = value
+            parsed = parse_dotenv_line(line)
+            if parsed is not None:
+                key, value = parsed
+                env[key] = value
     return env
 
 
 def load_email_env_config(path=".env"):
     env = load_dotenv(path)
+    # Real environment variables take precedence over .env, matching the usual
+    # dotenv convention, so a value can be overridden from the shell.
     for key in EMAIL_ENV_KEYS:
-        if key not in env and key in os.environ:
+        if key in os.environ:
             env[key] = os.environ[key]
 
     if not env:
@@ -79,9 +115,37 @@ def load_email_env_config(path=".env"):
     return {}
 
 
+def load_webhook_env_config(path=".env"):
+    """Return webhook settings from .env / the environment (environment wins).
+
+    The webhook URL works like a password (anyone holding it can post to the channel),
+    so it belongs in the git-ignored .env file rather than in config.yml.
+    """
+    env = load_dotenv(path)
+    for key in WEBHOOK_ENV_KEYS:
+        if key in os.environ:
+            env[key] = os.environ[key]
+
+    webhook_cfg = {}
+    if env.get("WEBHOOK_URL"):
+        webhook_cfg["webhook_url"] = env["WEBHOOK_URL"]
+    if env.get("WEBHOOK_FORMAT"):
+        webhook_cfg["webhook_format"] = env["WEBHOOK_FORMAT"].strip().lower()
+    return webhook_cfg
+
+
 def load_config(path="config.yml", env_path=".env"):
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
+
+    if cfg.get("webhook_url"):
+        logger.warning(
+            "webhook_url is set in %s, which is tracked by git; move it to WEBHOOK_URL in "
+            "the .env file to keep it private",
+            path,
+        )
+    # .env / environment values take precedence over config.yml.
+    cfg.update(load_webhook_env_config(env_path))
 
     email_env = load_email_env_config(env_path)
     if email_env:
@@ -132,6 +196,11 @@ def build_product_list(cfg):
     return fallback
 
 
+def _is_int(value):
+    # bool is a subclass of int in Python, so `true` in YAML would otherwise pass.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def validate_config(cfg, products):
     if not products:
         raise ValueError("No products configured in config.yml")
@@ -141,31 +210,35 @@ def validate_config(cfg, products):
             raise ValueError(f"Product entry missing 'url': {product}")
 
     if cfg.get("interval_seconds") is not None:
-        interval = cfg["interval_seconds"]
-        if not isinstance(interval, int) or interval <= 0:
+        if not _is_int(cfg["interval_seconds"]) or cfg["interval_seconds"] <= 0:
             raise ValueError("interval_seconds must be a positive integer")
 
     if cfg.get("stock_notification_cooldown_minutes") is not None:
         cooldown = cfg["stock_notification_cooldown_minutes"]
-        if not isinstance(cooldown, int) or cooldown < 0:
+        if not _is_int(cooldown) or cooldown < 0:
             raise ValueError(
                 "stock_notification_cooldown_minutes must be a non-negative integer"
             )
 
     if cfg.get("check_delay_seconds") is not None:
-        delay = cfg["check_delay_seconds"]
-        if not isinstance(delay, int) or delay < 0:
+        if not _is_int(cfg["check_delay_seconds"]) or cfg["check_delay_seconds"] < 0:
             raise ValueError("check_delay_seconds must be a non-negative integer")
 
     if cfg.get("checker_attempt_timeout_seconds") is not None:
         attempt_timeout = cfg["checker_attempt_timeout_seconds"]
-        if not isinstance(attempt_timeout, int) or attempt_timeout <= 0:
+        if not _is_int(attempt_timeout) or attempt_timeout <= 0:
             raise ValueError("checker_attempt_timeout_seconds must be a positive integer")
 
     if cfg.get("browser_concurrency") is not None:
         browser_concurrency = cfg["browser_concurrency"]
-        if not isinstance(browser_concurrency, int) or browser_concurrency <= 0:
+        if not _is_int(browser_concurrency) or browser_concurrency <= 0:
             raise ValueError("browser_concurrency must be a positive integer")
+
+    webhook_format = cfg.get("webhook_format")
+    if webhook_format is not None and webhook_format not in WEBHOOK_FORMATS:
+        raise ValueError(
+            "webhook_format must be one of: " + ", ".join(WEBHOOK_FORMATS)
+        )
 
     email_cfg = cfg.get("email")
     if email_cfg is None:

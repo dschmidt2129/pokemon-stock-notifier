@@ -10,13 +10,33 @@ Developed and tested with Python 3.14.
 
 ## Setup
 
-1. Install the Python dependencies:
+1. Create and activate a virtual environment. **Activate it in every new terminal** before
+   running the commands below, so `python` means the project's Python and not another one
+   installed on your machine:
+
+   ```bash
+   # Create it (once)
+   python -m venv .venv
+
+   # Activate it: Git Bash
+   source .venv/Scripts/activate
+   # Activate it: PowerShell
+   .\.venv\Scripts\Activate.ps1
+   # Activate it: macOS / Linux
+   source .venv/bin/activate
+   ```
+
+   Your prompt shows `(.venv)` while it is active. If PowerShell refuses to run
+   `Activate.ps1` ("running scripts is disabled"), run
+   `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, then activate again.
+
+2. Install the Python dependencies:
 
    ```bash
    python -m pip install -r requirements.txt
    ```
 
-2. Download the Chromium browser that Playwright drives. This is a separate step from
+3. Download the Chromium browser that Playwright drives. This is a separate step from
    `pip install`; without it every check fails with "Executable doesn't exist" and no
    alert is ever sent:
 
@@ -24,7 +44,11 @@ Developed and tested with Python 3.14.
    python -m playwright install chromium
    ```
 
-3. Edit `config.yml` and list the products to watch, each with a `name` and `url`:
+   Each Playwright version needs its own Chromium build, so run this with the venv
+   active. If it runs under a different Python, it installs a build this project's
+   Playwright won't use. Run it again after upgrading `playwright`.
+
+4. Edit `config.yml` and list the products to watch, each with a `name` and `url`:
 
    ```yaml
    products:
@@ -33,9 +57,9 @@ Developed and tested with Python 3.14.
    interval_seconds: 60
    ```
 
-4. (Optional) Set up [email](#email-notifications) and/or a [webhook](#webhook-notifications).
+5. (Optional) Set up a [Discord webhook](#webhook-notifications) and/or [email](#email-notifications).
 
-5. Run the notifier:
+6. Run the notifier (with the venv active):
 
    ```bash
    python notifier.py
@@ -55,7 +79,8 @@ what to fix.
 | `checker_attempt_timeout_seconds` | `45` | Hard limit for one browser check of one product. Each product gets up to 3 attempts per round. |
 | `browser_concurrency` | `2` | How many products are checked at the same time. Each one opens its own browser context and renderer processes, so raise it only after measuring memory use. |
 | `notify_desktop` | `true` | Show a desktop notification. If that fails (e.g. no desktop session), the alert is printed to the console instead. |
-| `webhook_url` | `""` | URL to POST a JSON alert to. Empty disables it. See [Webhook notifications](#webhook-notifications). |
+| `webhook_url` | `""` | Leave empty and set `WEBHOOK_URL` in `.env` instead, to keep it private. See [Webhook notifications](#webhook-notifications). |
+| `webhook_format` | `discord` | Payload format for `webhook_url`: `discord`, `slack`, or `json` (generic). |
 | `user_agent` | `""` | User-Agent for the browser and for the fallback HTTP request. Empty uses a built-in desktop Chrome User-Agent. |
 | `check_delay_seconds` | `5` | Accepted for compatibility but currently has **no effect**. |
 
@@ -103,24 +128,50 @@ EMAIL_USE_SSL=false
   written; a template that cannot be filled in is sent as-is. Without `EMAIL_BODY` the email
   contains the checker's result and the product URL.
 - The same keys can be set as environment variables instead. If a key is in both, the
-  `.env` value wins.
-- `.env` lines are plain `KEY=value`: inline `# comments` and `export` prefixes are not
-  supported. Values may be wrapped in single or double quotes.
+  environment variable wins, so you can override a `.env` value from the shell.
+- `.env` lines are `KEY=value`, optionally prefixed with `export`. Values may be wrapped in
+  single or double quotes. A `#` starts a comment only at the start of a line or after a
+  space on an unquoted value, so `PASSWORD=pa#ss` keeps the `#`; quote a value whose
+  text includes ` #`.
+- When a webhook is configured, email is the **fallback**: it is sent only if the webhook
+  fails. Without a webhook, every alert is emailed.
 
 ## Webhook notifications
 
-When an item is in stock the notifier POSTs this JSON to `webhook_url`:
+Discord is the default. Create a webhook in Discord (channel **Settings → Integrations →
+Webhooks → New Webhook → Copy Webhook URL**) and put it in your git-ignored `.env` file:
 
-```json
-{"title": "<name> In Stock", "message": "<details> -- <url>", "url": "<url>", "product": "<name>"}
+```env
+WEBHOOK_URL="https://discord.com/api/webhooks/..."
 ```
 
-Use a receiver that accepts arbitrary JSON, such as your own endpoint or a "catch hook" in
-an automation service. **Discord and Slack incoming webhooks reject this payload** (they
-require their own `content` / `text` formats), so pointing `webhook_url` straight at them
-does not work. A failed webhook is logged and does not stop the notifier.
+**Keep the webhook URL private.** Anyone who has it can post to your channel, so it goes in
+`.env` (or a `WEBHOOK_URL` environment variable), not in `config.yml`, which is committed
+to git. If you put it in `config.yml` anyway it still works, but a warning is logged at
+startup, and a `.env` value takes precedence. Failed webhook calls are logged with the URL
+masked. If the URL is ever exposed, delete the webhook in Discord and create a new one.
+
+Each alert is posted as a message with the product name, the checker's result and the
+product link. Mentions in the text never ping anyone.
+
+To use another service, set `webhook_format` in `config.yml` (or `WEBHOOK_FORMAT` in `.env`):
+
+| `webhook_format` | Sends |
+| --- | --- |
+| `discord` (default) | `{"content": "**<name> In Stock**\n<details>\n<url>"}` |
+| `slack` | `{"text": "*<name> In Stock*\n<details>\n<url>"}` for a Slack incoming webhook |
+| `json` | `{"title", "message", "url", "product"}` for your own endpoint or an automation service |
+
+If Discord rate-limits the webhook (HTTP 429, e.g. several restocks at once), the notifier
+waits as long as Discord asks and retries, up to 3 times; a requested wait over 15 seconds
+counts as a failure. If the webhook fails (network error, error response, or a rate limit
+that doesn't clear), the alert is sent by [email](#email-notifications) instead, when email
+is configured.
+Otherwise the failure is logged as an error; the notifier keeps running either way.
 
 ## Running the tests
+
+With the venv active:
 
 ```bash
 python -m pip install -r requirements-dev.txt

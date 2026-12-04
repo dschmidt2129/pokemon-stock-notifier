@@ -1,6 +1,157 @@
 from unittest.mock import MagicMock, patch
 
-from backends import notify_email
+import pytest
+import requests
+
+from backends import (
+    SecretRedactingFilter,
+    build_webhook_payload,
+    notify_desktop,
+    notify_email,
+    notify_webhook,
+    redact_secrets,
+)
+
+
+def test_discord_payload_is_default_shape_and_blocks_mentions():
+    payload = build_webhook_payload("discord", "ETB In Stock", "Found button", "https://t.co/x", "ETB")
+    assert payload["content"] == "**ETB In Stock**\nFound button\nhttps://t.co/x"
+    assert payload["allowed_mentions"] == {"parse": []}
+
+
+def test_discord_payload_respects_2000_char_limit():
+    payload = build_webhook_payload("discord", "T", "x" * 5000, "u", "p")
+    assert len(payload["content"]) == 2000
+
+
+def test_slack_and_json_payloads():
+    assert "text" in build_webhook_payload("slack", "T", "d", "u", "p")
+    assert build_webhook_payload("json", "T", "d", "u", "p") == {
+        "title": "T", "message": "d -- u", "url": "u", "product": "p",
+    }
+
+
+def test_unknown_webhook_format_raises():
+    with pytest.raises(ValueError, match="Unknown webhook format"):
+        build_webhook_payload("teams", "T", "d", "u", "p")
+
+
+def test_notify_webhook_reports_success_and_failure():
+    with patch("backends.requests.post") as post:
+        assert notify_webhook("https://hook", {"content": "x"}) is True
+        post.return_value.raise_for_status.side_effect = requests.HTTPError("400")
+        assert notify_webhook("https://hook", {"content": "x"}) is False
+
+
+def _response(status, retry_after_body=None, retry_after_header=None):
+    resp = MagicMock(status_code=status)
+    if retry_after_body is None:
+        resp.json.side_effect = ValueError("no json")
+    else:
+        resp.json.return_value = {"retry_after": retry_after_body}
+    resp.headers = {} if retry_after_header is None else {"Retry-After": retry_after_header}
+    return resp
+
+
+def test_notify_webhook_waits_and_retries_on_rate_limit():
+    responses = [_response(429, retry_after_body=0.5), _response(204)]
+    with patch("backends.requests.post", side_effect=responses) as post, \
+         patch("backends.time.sleep") as sleep:
+        assert notify_webhook("https://hook", {"content": "x"}) is True
+    assert post.call_count == 2
+    sleep.assert_called_once_with(0.5)
+
+
+def test_notify_webhook_uses_retry_after_header_when_no_json():
+    responses = [_response(429, retry_after_header="1.5"), _response(204)]
+    with patch("backends.requests.post", side_effect=responses), \
+         patch("backends.time.sleep") as sleep:
+        assert notify_webhook("https://hook", {"content": "x"}) is True
+    sleep.assert_called_once_with(1.5)
+
+
+def test_notify_webhook_gives_up_after_max_rate_limit_retries():
+    with patch("backends.requests.post", return_value=_response(429, retry_after_body=0.1)) as post, \
+         patch("backends.time.sleep") as sleep:
+        assert notify_webhook("https://hook", {"content": "x"}) is False
+    assert post.call_count == 4  # first try + 3 retries
+    assert sleep.call_count == 3
+
+
+def test_notify_webhook_does_not_wait_for_long_rate_limits():
+    with patch("backends.requests.post", return_value=_response(429, retry_after_body=60)) as post, \
+         patch("backends.time.sleep") as sleep:
+        assert notify_webhook("https://hook", {"content": "x"}) is False
+    assert post.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_failed_webhook_log_never_contains_the_url(caplog):
+    url = "https://discord.com/api/webhooks/123/SECRET-TOKEN"
+    errors = [
+        requests.HTTPError(f"400 Client Error: Bad Request for url: {url}"),
+        requests.ConnectionError(
+            "HTTPSConnectionPool(host='discord.com', port=443): Max retries exceeded "
+            "with url: /api/webhooks/123/SECRET-TOKEN"
+        ),
+    ]
+    for error in errors:
+        with patch("backends.requests.post", side_effect=error), caplog.at_level("ERROR"):
+            assert notify_webhook(url, {"content": "x"}) is False
+    assert "SECRET-TOKEN" not in caplog.text
+    assert "<webhook" in caplog.text
+
+
+def _capturing_logger(name, secrets=()):
+    """A logger writing to a StringIO through a handler that has the redaction filter."""
+    import io
+    import logging
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(SecretRedactingFilter(secrets))
+    logger = logging.getLogger(name)
+    logger.handlers = [handler]
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    return logger, stream
+
+
+def test_redaction_filter_masks_urllib3_style_debug_line():
+    # urllib3.connectionpool logs request lines like this at DEBUG level.
+    logger, stream = _capturing_logger("test.urllib3.connectionpool")
+    logger.debug('%s://%s:%s "%s %s %s" %s %s', "https", "discord.com", 443, "POST",
+                 "/api/webhooks/123456/SECRET-TOKEN", "HTTP/1.1", 429, 52)
+    output = stream.getvalue()
+    assert "SECRET-TOKEN" not in output
+    assert "/api/webhooks/<redacted>" in output
+    assert "discord.com:443" in output  # the rest of the line is kept
+
+
+def test_redaction_filter_masks_configured_url_and_tracebacks():
+    secret = "https://example.com/my-private-hook/abc123"
+    logger, stream = _capturing_logger("test.redaction.traceback", secrets=[secret])
+    try:
+        raise RuntimeError(f"failed posting to {secret}")
+    except RuntimeError:
+        logger.exception("Webhook call failed for %s", secret)
+    output = stream.getvalue()
+    assert "abc123" not in output
+    assert "RuntimeError" in output  # traceback still present
+
+
+def test_redact_secrets_masks_slack_webhook():
+    text = "POST https://hooks.slack.com/services/T000/B000/XXXXSECRET failed"
+    assert "XXXXSECRET" not in redact_secrets(text)
+
+
+def test_notify_desktop_truncates_to_windows_limits():
+    fake_notification = MagicMock()
+    with patch.dict("sys.modules", {"plyer": MagicMock(notification=fake_notification)}):
+        notify_desktop("T" * 100, "M" * 500)
+    kwargs = fake_notification.notify.call_args.kwargs
+    assert len(kwargs["title"]) == 63
+    assert len(kwargs["message"]) == 255
 
 
 def test_notify_email_skips_incomplete_config():
