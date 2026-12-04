@@ -184,9 +184,13 @@ that doesn't clear), the alert is sent by [email](#email-notifications) instead,
 is configured.
 Otherwise the failure is logged as an error; the notifier keeps running either way.
 
-An alert that reaches neither the webhook nor email isn't counted as sent: it is retried on
-the next round (and after a restart) until it gets through, even with a cooldown of `0`.
-While it keeps failing, the desktop popup, if enabled, repeats each round.
+An alert that reaches neither the webhook nor email isn't counted as sent: it is retried
+(also after a restart) until it gets through, even with a cooldown of `0`. Retries back
+off so a permanently broken channel (for example a deleted webhook) isn't hammered: the
+first retry is 1 minute after the failure, then 2, 4, 8 and 16 minutes, then every 30
+minutes. Each attempt logs an error and, if enabled, shows the desktop popup again. If the
+product goes out of stock in the meantime, the pending retry is dropped; a later restock
+is alerted straight away.
 
 ## Running the tests
 

@@ -10,6 +10,7 @@ import notifier
 from checker import StockResult, StockStatus
 from config import build_product_list, load_config, parse_dotenv_line, validate_config
 from notifier import (
+    alert_retry_delay,
     main,
     next_stock_state,
     render_email_body,
@@ -293,7 +294,33 @@ async def test_main_failed_alert_does_not_stop_the_loop():
     )
     assert alerts.await_count == 2
 
-EMAIL_CFG = {"smtp_server": "smtp.example.com", "from": "a@x.com", "to": "b@x.com"}
+
+def test_alert_retry_delay_doubles_and_is_capped():
+    assert alert_retry_delay(0) == 0
+    assert [alert_retry_delay(n) for n in range(1, 7)] == [60, 120, 240, 480, 960, 1800]
+    assert alert_retry_delay(50) == 1800
+
+
+async def test_main_backs_off_retries_of_a_broken_alert_channel():
+    # Every delivery fails. Attempt 1 at t=0 (next try 60s later), skipped at t=30,
+    # attempt 2 at t=60 (next try 120s later, t=180), skipped at t=90, attempt 3 at t=180.
+    alerts, _ = await _run_main(
+        _cfg("a", cooldown_minutes=0), {"a": [IN] * 5}, [0, 30, 60, 90, 180], rounds=5,
+        alert_results=[False, False, False],
+    )
+    assert alerts.await_count == 3
+
+
+async def test_main_out_of_stock_resets_alert_back_off():
+    # The failed alert at t=0 sets a 60s back-off, but the product goes out of stock and
+    # restocks at t=20: that's a new restock, alerted straight away.
+    alerts, _ = await _run_main(
+        _cfg("a", cooldown_minutes=0), {"a": [IN, OUT, IN]}, [0, 10, 20], rounds=3,
+        alert_results=[False, True],
+    )
+    assert alerts.await_count == 2
+
+EMAIL_CFG ={"smtp_server": "smtp.example.com", "from": "a@x.com", "to": "b@x.com"}
 
 
 async def _send(webhook_ok, *, webhook_url="https://discord.example/hook", email_enabled=True):
@@ -510,7 +537,7 @@ async def test_main_passes_configured_retry_settings_to_checker():
     cfg = {**_cfg("a"), "checker_max_attempts": 5, "checker_retry_delay_seconds": 1}
     _, checker = await _run_main(cfg, {"a": [OUT]}, [0], rounds=1)
     kwargs = checker.check.await_args.kwargs
-    assert kwargs["max_retries"] == 5 and kwargs["retry_delay"] == 1
+    assert kwargs["max_attempts"] == 5 and kwargs["retry_delay"] == 1
 
 
 def test_validate_config_rejects_non_string_state_file():

@@ -631,21 +631,23 @@ class Checker:
                 f"get_target_cart_button exceeded {attempt_timeout_seconds}s for {url}"
             )
 
-    async def is_in_stock(self, url, max_retries=3, retry_delay=3, attempt_timeout_seconds=None):
+    async def is_in_stock(self, url, max_attempts=3, retry_delay=3, attempt_timeout_seconds=None):
         """Legacy API: return ``(in_stock, details)``."""
         result = await self.check(
             url,
-            max_retries=max_retries,
+            max_attempts=max_attempts,
             retry_delay=retry_delay,
             attempt_timeout_seconds=attempt_timeout_seconds,
         )
         return result.status is StockStatus.IN_STOCK, result.details
 
-    async def check(self, url, max_retries=3, retry_delay=3, attempt_timeout_seconds=None):
+    async def check(self, url, max_attempts=3, retry_delay=3, attempt_timeout_seconds=None):
         """Return a four-state StockResult for ``url``.
 
         The status is decided directly from the check's outcome, never inferred from
-        the wording of the details message.
+        the wording of the details message. ``max_attempts`` is the total number of
+        browser attempts (not retries after the first), with ``retry_delay`` seconds
+        between them.
         """
         # Retry on transient Playwright errors (e.g. "Target crashed", "Target page closed")
         # or a stalled attempt; each retry opens a fresh context on the shared browser.
@@ -653,7 +655,7 @@ class Checker:
             attempt_timeout_seconds = self.attempt_timeout_seconds
 
         add_button, click_ok = None, False
-        for attempt in range(1, max_retries + 1):
+        for attempt in range(1, max_attempts + 1):
             try:
                 add_button, click_ok = await self._get_target_cart_button_with_timeout(
                     url, attempt_timeout_seconds
@@ -662,13 +664,13 @@ class Checker:
                     # Bot-check overlay was never cleared; retry after a delay
                     logger.warning(
                         "Bot-check blocked attempt %d/%d for %s; retrying in %ss…",
-                        attempt, max_retries, url, retry_delay,
+                        attempt, max_attempts, url, retry_delay,
                     )
-                    if attempt < max_retries:
+                    if attempt < max_attempts:
                         await asyncio.sleep(retry_delay)
                         continue
                     else:
-                        logger.error("All %d attempts blocked by bot-check for %s", max_retries, url)
+                        logger.error("All %d attempts blocked by bot-check for %s", max_attempts, url)
                         return StockResult(
                             StockStatus.BLOCKED, "Bot-check overlay blocked all attempts"
                         )
@@ -676,16 +678,16 @@ class Checker:
             except Exception as exc:  # noqa: BLE001 - retry all transient checker failures
                 logger.warning(
                     "get_target_cart_button attempt %d/%d failed for %s: %s",
-                    attempt, max_retries, url, exc,
+                    attempt, max_attempts, url, exc,
                 )
-                if attempt < max_retries:
+                if attempt < max_attempts:
                     logger.info("Retrying in %ss…", retry_delay)
                     await asyncio.sleep(retry_delay)
                 else:
-                    logger.error("All %d attempts failed for %s", max_retries, url)
+                    logger.error("All %d attempts failed for %s", max_attempts, url)
                     return StockResult(
                         StockStatus.UNKNOWN,
-                        f"Checker failed after {max_retries} attempts: {exc}",
+                        f"Checker failed after {max_attempts} attempts: {exc}",
                     )
 
         if add_button is not None and add_button.get("found") is False:

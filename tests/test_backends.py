@@ -6,10 +6,12 @@ import requests
 from backends import (
     SecretRedactingFilter,
     build_webhook_payload,
+    install_log_redaction,
     notify_desktop,
     notify_email,
     notify_webhook,
     redact_secrets,
+    uninstall_log_redaction,
 )
 
 
@@ -138,6 +140,47 @@ def test_redaction_filter_masks_configured_url_and_tracebacks():
     output = stream.getvalue()
     assert "abc123" not in output
     assert "RuntimeError" in output  # traceback still present
+
+
+def test_installed_redaction_works_without_any_handler_filter(monkeypatch, capsys):
+    # With no logging configured at all, warnings go to logging.lastResort (stderr).
+    # install_log_redaction must mask them even though no handler has a filter.
+    import logging
+
+    secret = "https://example.com/my-private-hook/abc123"
+    logger = logging.getLogger("test.redaction.unconfigured")
+    monkeypatch.setattr(logger, "handlers", [])
+    monkeypatch.setattr(logger, "propagate", False)  # skip pytest's root handlers
+    install_log_redaction([secret])
+    try:
+        try:
+            raise RuntimeError(f"failed posting to {secret}")
+        except RuntimeError:
+            logger.exception("Webhook call failed for %s", secret)
+    finally:
+        uninstall_log_redaction()
+    err = capsys.readouterr().err
+    assert "abc123" not in err
+    assert "my-private-hook" not in err
+    assert "Webhook call failed for <webhook URL>" in err
+    assert "RuntimeError" in err  # traceback still present
+
+
+def test_install_log_redaction_is_idempotent_and_reversible():
+    import logging
+
+    original = logging.getLogRecordFactory()
+    install_log_redaction(["https://example.com/one"])
+    install_log_redaction(["https://example.com/two"])
+    try:
+        record = logging.getLogger("x").makeRecord(
+            "x", logging.INFO, __file__, 1, "%s %s",
+            ("https://example.com/one", "https://example.com/two"), None,
+        )
+        assert record.getMessage() == "<webhook URL> <webhook URL>"
+    finally:
+        uninstall_log_redaction()
+    assert logging.getLogRecordFactory() is original
 
 
 def test_redact_secrets_masks_slack_webhook():

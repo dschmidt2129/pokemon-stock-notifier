@@ -163,44 +163,78 @@ def redact_secrets(text, secrets=()):
     return text
 
 
+_traceback_formatter = logging.Formatter()
+
+
+def _redact_record(record, secrets):
+    """Mask secrets in a LogRecord's message and traceback, in place."""
+    try:
+        message = record.getMessage()
+    except Exception:  # noqa: BLE001 - a bad log call must not break logging
+        return
+    redacted = redact_secrets(message, secrets)
+    if redacted != message:
+        record.msg = redacted
+        record.args = None
+    if record.exc_info and not record.exc_text:
+        # Pre-render the traceback so its exception text is redacted too; formatters
+        # use exc_text as-is when it is already set.
+        record.exc_text = redact_secrets(
+            _traceback_formatter.formatException(record.exc_info), secrets
+        )
+
+
 class SecretRedactingFilter(logging.Filter):
     """Logging filter that masks webhook URLs in messages and tracebacks.
 
-    Attach it to *handlers* (see install_log_redaction): a handler filter sees records
-    from every logger, including third-party ones such as urllib3, which logs each
-    request line (with the webhook path) at DEBUG level.
+    For attaching to a specific handler. The notifier itself uses
+    install_log_redaction, which covers every handler, including ones added later.
     """
-
-    _formatter = logging.Formatter()
 
     def __init__(self, secrets=()):
         super().__init__()
         self.secrets = [s for s in secrets if s]
 
     def filter(self, record):
-        try:
-            message = record.getMessage()
-        except Exception:  # noqa: BLE001 - a bad log call must not break logging
-            return True
-        redacted = redact_secrets(message, self.secrets)
-        if redacted != message:
-            record.msg = redacted
-            record.args = None
-        if record.exc_info and not record.exc_text:
-            # Pre-render the traceback so its exception text is redacted too; the
-            # handler's formatter uses exc_text as-is when it is already set.
-            record.exc_text = redact_secrets(
-                self._formatter.formatException(record.exc_info), self.secrets
-            )
+        _redact_record(record, self.secrets)
         return True
 
 
+# Secrets masked by the installed record factory, and the factory it wraps.
+_redacted_secrets = []
+_wrapped_record_factory = None
+
+
+def _redacting_record_factory(*args, **kwargs):
+    record = _wrapped_record_factory(*args, **kwargs)
+    _redact_record(record, _redacted_secrets)
+    return record
+
+
 def install_log_redaction(secrets=()):
-    """Add a SecretRedactingFilter to every root-logger handler. Returns the filter."""
-    redaction_filter = SecretRedactingFilter(secrets)
-    for handler in logging.getLogger().handlers:
-        handler.addFilter(redaction_filter)
-    return redaction_filter
+    """Mask ``secrets`` (and known webhook token patterns) in every log record.
+
+    Redaction happens when the record is created, so it applies no matter how logging
+    is set up: handlers added later, Python's last-resort stderr output when no logging
+    is configured, and third-party loggers such as urllib3 (which logs request paths at
+    DEBUG level). Calling it again adds more secrets; the factory is installed once.
+    """
+    global _wrapped_record_factory
+    for secret in secrets:
+        if secret and secret not in _redacted_secrets:
+            _redacted_secrets.append(secret)
+    if _wrapped_record_factory is None:
+        _wrapped_record_factory = logging.getLogRecordFactory()
+        logging.setLogRecordFactory(_redacting_record_factory)
+
+
+def uninstall_log_redaction():
+    """Undo install_log_redaction (restore the previous factory and forget the secrets)."""
+    global _wrapped_record_factory
+    if _wrapped_record_factory is not None:
+        logging.setLogRecordFactory(_wrapped_record_factory)
+        _wrapped_record_factory = None
+    _redacted_secrets.clear()
 
 
 def notify_email(email_cfg, title, message, body=""):

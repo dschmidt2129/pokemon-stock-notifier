@@ -342,7 +342,7 @@ class TestIsInStock:
             side_effect=TimeoutError("timed out")
         )
         with patch("checker.asyncio.sleep", new_callable=AsyncMock):
-            in_stock, details = await checker.is_in_stock(URL, max_retries=2, retry_delay=0)
+            in_stock, details = await checker.is_in_stock(URL, max_attempts=2, retry_delay=0)
         assert in_stock is False
         assert "2 attempts" in details
         assert "timed out" in details
@@ -350,7 +350,7 @@ class TestIsInStock:
     async def test_uses_instance_timeout_default(self):
         checker = Checker(attempt_timeout_seconds=17)
         checker._get_target_cart_button_with_timeout = AsyncMock(return_value=(_button(), True))
-        await checker.is_in_stock(URL, max_retries=1)
+        await checker.is_in_stock(URL, max_attempts=1)
         assert checker._get_target_cart_button_with_timeout.await_args.args[1] == 17
 
 
@@ -399,7 +399,7 @@ class TestCheck:
 
     async def test_exhausted_errors_are_unknown_even_if_message_says_blocked(self):
         result = await self._check(
-            RuntimeError("request blocked"), RuntimeError("request blocked"), max_retries=2
+            RuntimeError("request blocked"), RuntimeError("request blocked"), max_attempts=2
         )
         assert result.status is StockStatus.UNKNOWN
 

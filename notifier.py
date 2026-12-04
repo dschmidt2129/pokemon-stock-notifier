@@ -165,6 +165,22 @@ def next_stock_state(status, was_in_stock):
     return was_in_stock
 
 
+ALERT_RETRY_BASE_SECONDS = 60
+ALERT_RETRY_MAX_SECONDS = 30 * 60
+
+
+def alert_retry_delay(failures):
+    """Seconds to wait before retrying an alert that has failed ``failures`` times in a row.
+
+    Doubles from 1 minute per failure, capped at 30 minutes, so a permanently broken
+    channel (e.g. a deleted webhook) isn't hammered, and doesn't log an error and show
+    a popup, every round.
+    """
+    if failures <= 0:
+        return 0
+    return min(ALERT_RETRY_BASE_SECONDS * 2 ** (failures - 1), ALERT_RETRY_MAX_SECONDS)
+
+
 def rotated(items, round_number):
     """``items`` rotated to start at ``round_number``, so a different item goes first each round.
 
@@ -235,6 +251,11 @@ async def main():
     urls = [product["url"] for product in products]
     last_in_stock, last_notification_time = load_state(state_file, urls)
     saved_state = (dict(last_in_stock), dict(last_notification_time))
+    # Back-off for alerts that couldn't be delivered: consecutive failures per URL and
+    # the earliest time the next attempt may be made. Kept in memory only, so a restart
+    # retries straight away.
+    alert_failures = dict.fromkeys(urls, 0)
+    alert_retry_at = dict.fromkeys(urls, 0.0)
 
     logger.info("Starting notifier for %s products (every %ss)", len(products), interval)
     for product in products:
@@ -246,9 +267,9 @@ async def main():
     # Size the round cap from the worst case: every product exhausting all retries
     # (each attempt is already hard-capped by checker_attempt_timeout), run in
     # batches of max_concurrent, plus a little slack for context setup/teardown.
-    max_retries = cfg.get("checker_max_attempts", 3)
+    max_attempts = cfg.get("checker_max_attempts", 3)
     retry_delay = cfg.get("checker_retry_delay_seconds", 3)
-    worst_case_per_check = max_retries * checker_attempt_timeout + (max_retries - 1) * retry_delay
+    worst_case_per_check = max_attempts * checker_attempt_timeout + (max_attempts - 1) * retry_delay
     batches = math.ceil(len(products) / max_concurrent)
     per_round_timeout = batches * worst_case_per_check + 30
     round_number = 0
@@ -257,7 +278,7 @@ async def main():
         async with semaphore:
             try:
                 result = await checker.check(
-                    product["url"], max_retries=max_retries, retry_delay=retry_delay
+                    product["url"], max_attempts=max_attempts, retry_delay=retry_delay
                 )
                 return product, result, None
             except Exception as exc:  # noqa: BLE001 - isolate failures per product
@@ -289,10 +310,20 @@ async def main():
                 )
                 now = time.time()
 
+                if result.status is StockStatus.OUT_OF_STOCK:
+                    # The restock is over; a pending alert retry no longer applies.
+                    alert_failures[url] = 0
+                    alert_retry_at[url] = 0.0
+
                 alert_undelivered = False
-                if should_alert(
+                wants_alert = should_alert(
                     result.status, last_in_stock[url], last_notification_time[url], now, cooldown_seconds
-                ):
+                )
+                if wants_alert and now < alert_retry_at[url]:
+                    # An earlier attempt failed and its back-off hasn't passed yet. Keep the
+                    # state unchanged so the alert is still pending for a later round.
+                    alert_undelivered = True
+                elif wants_alert:
                     logger.info("In stock! %s", name)
                     delivered = False
                     try:
@@ -306,16 +337,27 @@ async def main():
                             email_cfg=email_cfg,
                             email_enabled=email_enabled,
                         )
-                    except Exception:  # noqa: BLE001 - one failed alert must not stop the loop
+                    except Exception:  # one failed alert must not stop the loop
                         logger.exception("Sending notifications failed for %s", name)
                     if delivered:
                         last_notification_time[url] = now
+                        alert_failures[url] = 0
+                        alert_retry_at[url] = 0.0
                     else:
                         # Don't record it as alerted: leave the remembered state and alert
-                        # time unchanged so should_alert() fires again next round, even
-                        # with a cooldown of 0 (otherwise this restock would be missed).
+                        # time unchanged so should_alert() fires again later, even with a
+                        # cooldown of 0 (otherwise this restock would be missed). Retry
+                        # after a growing delay rather than every round.
                         alert_undelivered = True
-                        logger.warning("Alert for %s not delivered; retrying next round", name)
+                        alert_failures[url] += 1
+                        delay = alert_retry_delay(alert_failures[url])
+                        alert_retry_at[url] = now + delay
+                        logger.warning(
+                            "Alert for %s not delivered (attempt %d); retrying in %ds",
+                            name,
+                            alert_failures[url],
+                            delay,
+                        )
 
                 if not alert_undelivered:
                     last_in_stock[url] = next_stock_state(result.status, last_in_stock[url])
