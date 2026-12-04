@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import asyncio
+import os
 import threading
 
 import notifier
@@ -13,10 +14,12 @@ from notifier import (
     alert_retry_delay,
     main,
     next_stock_state,
+    parse_args,
     render_email_body,
     rotated,
     run_round,
     send_alerts,
+    send_test_alert,
     should_alert,
 )
 
@@ -630,6 +633,70 @@ def test_validate_config_accepts_good_or_empty_email_settings(tmp_path, extra):
     cfg, products = _email_env(tmp_path, extra)
     validate_config(cfg, products)
     assert cfg["email"].get("smtp_port") != ""  # empty means "use the default"
+
+
+def test_email_ca_file_is_resolved_and_validated(tmp_path):
+    import certifi
+
+    cfg, products = _email_env(tmp_path, f"EMAIL_CA_FILE={certifi.where()}\n")
+    validate_config(cfg, products)  # a real certificate bundle loads fine
+
+    cfg, products = _email_env(tmp_path, "EMAIL_CA_FILE=missing-cert.pem\n")
+    assert cfg["email"]["ca_file"].endswith("missing-cert.pem")
+    assert os.path.isabs(cfg["email"]["ca_file"])  # relative to the project folder
+    with pytest.raises(ValueError, match="EMAIL_CA_FILE"):
+        validate_config(cfg, products)
+
+    not_a_cert = tmp_path / "not-a-cert.pem"
+    not_a_cert.write_text("hello", encoding="utf-8")
+    cfg, products = _email_env(tmp_path, f"EMAIL_CA_FILE={not_a_cert}\n")
+    with pytest.raises(ValueError, match="EMAIL_CA_FILE"):
+        validate_config(cfg, products)
+
+
+TEST_CFG = {
+    "webhook_url": "https://discord.example/hook",
+    "email": {"smtp_server": "smtp.example.com", "from": "a@x.com", "to": "b@x.com"},
+    "notify_desktop": True,
+}
+
+
+async def _test_alert(cfg, webhook_ok=True, email_ok=True):
+    with patch("notifier.notify_webhook", MagicMock(return_value=webhook_ok)) as webhook, \
+         patch("notifier.notify_email", MagicMock(return_value=email_ok)) as email, \
+         patch("notifier.notify_desktop", MagicMock()) as desktop:
+        ok = await send_test_alert(cfg, "https://t.co/x")
+    return ok, webhook, email, desktop
+
+
+async def test_test_alert_tries_every_channel_even_when_webhook_works():
+    ok, webhook, email, desktop = await _test_alert(TEST_CFG)
+    assert ok is True
+    webhook.assert_called_once()
+    email.assert_called_once()  # not just a fallback: each channel is checked
+    desktop.assert_called_once()
+    assert "Test alert" in webhook.call_args.args[1]["content"]
+
+
+@pytest.mark.parametrize("webhook_ok, email_ok", [(False, True), (True, False)])
+async def test_test_alert_reports_any_failed_channel(webhook_ok, email_ok):
+    ok, _, _, _ = await _test_alert(TEST_CFG, webhook_ok=webhook_ok, email_ok=email_ok)
+    assert ok is False
+
+
+async def test_test_alert_skips_unconfigured_channels(caplog):
+    caplog.set_level("INFO")
+    ok, webhook, email, desktop = await _test_alert({"notify_desktop": False})
+    assert ok is True
+    webhook.assert_not_called()
+    email.assert_not_called()
+    desktop.assert_not_called()
+    assert "no webhook or email is configured" in caplog.text
+
+
+def test_parse_args():
+    assert parse_args(["--test-alert"]).test_alert is True
+    assert parse_args([]).test_alert is False
 
 
 def test_render_email_body_fills_known_placeholders():

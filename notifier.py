@@ -1,6 +1,8 @@
+import argparse
 import asyncio
 import logging
 import math
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -221,19 +223,113 @@ async def run_round(products, check_one, timeout):
                 task.cancel()
 
 
+def alert_channels(cfg):
+    """The alert settings from a loaded config: which channels are on, and their settings."""
+    email_cfg = cfg.get("email") or {}
+    return {
+        "desktop": cfg.get("notify_desktop", True),
+        "webhook_url": cfg.get("webhook_url") or "",
+        "webhook_format": cfg.get("webhook_format") or "discord",
+        "email_cfg": email_cfg,
+        "email_enabled": bool(
+            email_cfg and any(email_cfg.get(k) for k in ("smtp_server", "from", "to"))
+        ),
+    }
+
+
+TEST_ALERT_NAME = "Pokemon Stock Notifier test"
+TEST_ALERT_DETAILS = "Test alert: if you can read this, alerts reach you. Nothing is in stock."
+
+
+async def send_test_alert(cfg, url):
+    """Send one test alert through *each* configured channel and report the results.
+
+    Unlike a real alert, the webhook and email are both tried (not email only as a
+    fallback), so each can be checked. ``url`` is the product link put in the message.
+    Returns True if every configured webhook/email channel succeeded.
+    """
+    channels = alert_channels(cfg)
+    title = f"{TEST_ALERT_NAME} In Stock"
+    message = f"{TEST_ALERT_DETAILS} -- {url}"
+    all_ok = True
+
+    desktop_task = None
+    if channels["desktop"]:
+        # Runs alongside the others: plyer can hold its thread while the popup shows.
+        desktop_task = asyncio.create_task(asyncio.to_thread(notify_desktop, title, message))
+
+    if channels["webhook_url"]:
+        payload = build_webhook_payload(
+            channels["webhook_format"], title, TEST_ALERT_DETAILS, url, TEST_ALERT_NAME
+        )
+        if await asyncio.to_thread(notify_webhook, channels["webhook_url"], payload):
+            logger.info("Test alert: webhook (%s) OK", channels["webhook_format"])
+        else:
+            all_ok = False
+            logger.error("Test alert: webhook FAILED (see the error above)")
+    else:
+        logger.info("Test alert: webhook not configured (set WEBHOOK_URL in .env)")
+
+    if channels["email_enabled"]:
+        email_cfg = channels["email_cfg"]
+        body = render_email_body(email_cfg.get("body", ""), TEST_ALERT_NAME, url)
+        if await asyncio.to_thread(notify_email, email_cfg, title, message, body):
+            logger.info("Test alert: email OK (check the inbox, and the spam folder)")
+        else:
+            all_ok = False
+            logger.error("Test alert: email FAILED (see the error above)")
+    else:
+        logger.info("Test alert: email not configured (set SMTP_SERVER etc. in .env)")
+
+    if desktop_task is not None:
+        await desktop_task
+        logger.info("Test alert: desktop notification sent (check your screen)")
+    else:
+        logger.info("Test alert: desktop notifications are off (notify_desktop: false)")
+
+    if not channels["webhook_url"] and not channels["email_enabled"]:
+        logger.warning(
+            "Test alert: no webhook or email is configured, so alerts only reach this computer"
+        )
+    return all_ok
+
+
+async def run_test_alert():
+    """Load and validate the config like main(), then send a test alert. Returns True on success."""
+    cfg = load_config()
+    products = build_product_list(cfg)
+    validate_config(cfg, products)
+    install_log_redaction([cfg.get("webhook_url")])
+    return await send_test_alert(cfg, products[0]["url"])
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Watch product pages and send an alert when an item comes into stock."
+    )
+    parser.add_argument(
+        "--test-alert",
+        action="store_true",
+        help="send one test alert through every configured channel (desktop, webhook, "
+        "email), report which ones worked, and exit",
+    )
+    return parser.parse_args(argv)
+
+
 async def main():
     cfg = load_config()
     products = build_product_list(cfg)
     validate_config(cfg, products)
     interval = cfg.get("interval_seconds", 30)
-    webhook = cfg.get("webhook_url")
+    channels = alert_channels(cfg)
     # Mask the webhook URL in every log line from here on, including third-party
     # library logs (urllib3 logs request paths at DEBUG level) and tracebacks.
-    install_log_redaction([webhook])
-    webhook_format = cfg.get("webhook_format") or "discord"
-    desktop = cfg.get("notify_desktop", True)
-    email_cfg = cfg.get("email") or {}
-    email_enabled = bool(email_cfg and any(email_cfg.get(k) for k in ("smtp_server", "from", "to")))
+    install_log_redaction([channels["webhook_url"]])
+    webhook = channels["webhook_url"]
+    webhook_format = channels["webhook_format"]
+    desktop = channels["desktop"]
+    email_cfg = channels["email_cfg"]
+    email_enabled = channels["email_enabled"]
 
     cooldown_minutes = cfg.get("stock_notification_cooldown_minutes", 5)
     cooldown_seconds = cooldown_minutes * 60
@@ -373,5 +469,8 @@ async def main():
 
 
 if __name__ == "__main__":
+    args = parse_args()
     configure_logging()
+    if args.test_alert:
+        sys.exit(0 if asyncio.run(run_test_alert()) else 1)
     asyncio.run(main())

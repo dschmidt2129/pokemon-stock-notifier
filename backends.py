@@ -293,8 +293,10 @@ def notify_email(email_cfg, title, message, body=""):
         use_ssl = bool(use_ssl) or smtp_port == 465
         # Without an explicit context, smtplib encrypts but does NOT check the server's
         # certificate or host name, so anyone able to intercept the connection could
-        # pose as the mail server and read the password. Verify both.
-        tls_context = ssl.create_default_context()
+        # pose as the mail server and read the password. Verify both. EMAIL_CA_FILE
+        # (ca_file) trusts a self-signed or private-CA certificate instead of the
+        # system's list; the host name is still checked.
+        tls_context = ssl.create_default_context(cafile=email_cfg.get("ca_file") or None)
         if use_ssl:
             smtp = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=10, context=tls_context)
         else:

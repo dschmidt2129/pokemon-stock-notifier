@@ -57,7 +57,8 @@ Developed and tested with Python 3.14.
    interval_seconds: 60
    ```
 
-5. (Optional) Set up a [Discord webhook](#webhook-notifications) and/or [email](#email-notifications).
+5. (Optional) Set up a [Discord webhook](#webhook-notifications) and/or [email](#email-notifications),
+   then [send a test alert](#testing-your-alerts) to check them.
 
 6. Run the notifier (with the venv active):
 
@@ -140,8 +141,12 @@ EMAIL_USE_SSL=false
 - `SMTP_PORT` defaults to `587` (STARTTLS when `EMAIL_USE_TLS` is true, the default). Port
   `465` always uses an SSL connection, whatever `EMAIL_USE_SSL` says.
 - The mail server's certificate and host name are verified, so the connection fails rather
-  than sending your password to an impostor. A server with a self-signed or expired
-  certificate is therefore rejected.
+  than sending your password to an impostor. Public providers (Gmail, Outlook, etc.) work
+  as-is. For a server with a **self-signed** or private-CA certificate, save that
+  certificate (or its CA's) as a PEM file and set `EMAIL_CA_FILE=path/to/cert.pem` (a
+  relative path is relative to the project folder). Only that file is then trusted, and
+  the certificate must still match `SMTP_SERVER`'s host name. An **expired** certificate
+  has to be renewed on the server; there is deliberately no switch to skip verification.
 - The notifier won't send `EMAIL_PASSWORD` over an unencrypted connection: with a username
   and password set, `EMAIL_USE_TLS=false` on a port other than `465` is refused at startup.
 - `EMAIL_TO` accepts a comma-separated list and must contain at least one address.
@@ -197,6 +202,19 @@ first retry is 1 minute after the failure, then 2, 4, 8 and 16 minutes, then eve
 minutes. Each attempt logs an error and, if enabled, shows the desktop popup again. If the
 product goes out of stock in the meantime, the pending retry is dropped; a later restock
 is alerted straight away.
+
+## Testing your alerts
+
+Check your Discord webhook, email and desktop notifications without waiting for a restock:
+
+```bash
+python notifier.py --test-alert
+```
+
+This loads and validates the config as usual, sends one message marked as a test through
+**each** configured channel (both the webhook and email, not email only as a fallback), logs
+which ones worked, and exits. The exit code is `0` if every configured webhook/email channel
+succeeded and `1` otherwise. Nothing is checked or saved to the state file.
 
 ## Running the tests
 

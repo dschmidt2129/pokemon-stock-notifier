@@ -255,6 +255,24 @@ def _assert_verifying_context(context):
     assert context.check_hostname is True
 
 
+def test_notify_email_trusts_configured_ca_file():
+    import ssl
+
+    import certifi
+
+    cfg = {
+        "smtp_server": "smtp.example.com", "smtp_port": 587, "from": "a@example.com",
+        "to": "b@example.com", "ca_file": certifi.where(),
+    }
+    mock_smtp = MagicMock()
+    mock_context = MagicMock(__enter__=MagicMock(return_value=mock_smtp), __exit__=MagicMock(return_value=None))
+    with patch("backends.smtplib.SMTP", return_value=mock_context), \
+         patch("backends.ssl.create_default_context", wraps=ssl.create_default_context) as make_ctx:
+        assert notify_email(cfg, "T", "M") is True
+    make_ctx.assert_called_once_with(cafile=certifi.where())
+    _assert_verifying_context(mock_smtp.starttls.call_args.kwargs["context"])
+
+
 def test_notify_email_refuses_password_over_plaintext():
     cfg = {
         "smtp_server": "smtp.example.com", "smtp_port": 25, "username": "user",

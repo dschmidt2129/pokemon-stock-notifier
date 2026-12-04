@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+import ssl
 from pathlib import Path
 
 import yaml
@@ -18,6 +19,7 @@ EMAIL_ENV_KEYS = (
     "EMAIL_BODY",
     "EMAIL_USE_TLS",
     "EMAIL_USE_SSL",
+    "EMAIL_CA_FILE",
 )
 WEBHOOK_ENV_KEYS = ("WEBHOOK_URL", "WEBHOOK_FORMAT")
 # The project folder: relative paths for config.yml, .env and the state file are
@@ -120,6 +122,7 @@ def load_email_env_config(path=".env", dotenv=None):
         "body": env.get("EMAIL_BODY"),
         "use_tls": _env_bool_setting(env.get("EMAIL_USE_TLS")),
         "use_ssl": _env_bool_setting(env.get("EMAIL_USE_SSL")),
+        "ca_file": env.get("EMAIL_CA_FILE"),
     }
 
     if any(email_cfg.get(key) for key in ("smtp_server", "username", "password", "from", "to")):
@@ -194,6 +197,11 @@ def load_config(path="config.yml", env_path=".env"):
         base_email = cfg.get("email") or {}
         if isinstance(base_email, dict):
             cfg["email"] = {**base_email, **email_env["email"]}
+
+    # Like the other files, a relative EMAIL_CA_FILE is relative to the project folder.
+    email_cfg = cfg.get("email")
+    if isinstance(email_cfg, dict) and isinstance(email_cfg.get("ca_file"), str) and email_cfg["ca_file"]:
+        email_cfg["ca_file"] = str(resolve_path(email_cfg["ca_file"]))
 
     return cfg
 
@@ -345,6 +353,17 @@ def validate_config(cfg, products):
                 f"{env_key} must be true or false (also accepted: yes/no, on/off, 1/0); "
                 f"got {value!r}"
             )
+
+    ca_file = email_cfg.get("ca_file")
+    if ca_file not in (None, ""):
+        # Load it now, so a wrong path or a file that isn't a certificate is reported at
+        # startup rather than when the first alert email is sent.
+        try:
+            ssl.create_default_context(cafile=str(ca_file))
+        except (OSError, ssl.SSLError, TypeError) as exc:
+            raise ValueError(
+                f"EMAIL_CA_FILE could not be loaded as a certificate file ({ca_file}): {exc}"
+            ) from exc
 
     if not parse_recipients(email_cfg.get("to")):
         raise ValueError("EMAIL_TO must contain at least one email address")
