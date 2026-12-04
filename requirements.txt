@@ -1,11 +1,11 @@
+# Runtime dependencies. For tests and development, install requirements-dev.txt instead.
+# Minimum versions: the security floors for requests/urllib3/idna come from the
+# vulnerability-remediation update; the rest are the versions this project is tested with.
 requests>=2.33.0
 urllib3>=2.8.0
 idna>=3.15
-beautifulsoup4
-soupsieve>=2.9.0
-pyyaml
-plyer
-pytest
-pytest-asyncio
-playwright
-playwright-stealth
+pyyaml>=6.0.3
+plyer>=2.1.0
+playwright>=1.61.0
+# checker.py uses the 2.x API (playwright_stealth.Stealth).
+playwright-stealth>=2.0.3,<3

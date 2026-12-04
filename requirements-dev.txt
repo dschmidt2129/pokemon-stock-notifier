@@ -1,0 +1,7 @@
+# Test and development dependencies (includes the runtime ones).
+-r requirements.txt
+pytest>=9.0.3
+# Required: setup.cfg sets asyncio_mode = auto for the async checker tests.
+pytest-asyncio>=1.5.0
+# Required: setup.cfg passes --cov options to every pytest run.
+pytest-cov>=7.1.0
