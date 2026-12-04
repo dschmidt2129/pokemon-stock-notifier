@@ -2,7 +2,13 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from checker import Checker, PlaywrightError, StockStatus, _should_block_request
+from checker import (
+    Checker,
+    PlaywrightError,
+    StockStatus,
+    _should_block_request,
+    default_user_agent,
+)
 
 URL = "https://www.target.com/p/some-product/-/A-12345"
 
@@ -32,8 +38,17 @@ def _handle(text, *, visible=True, enabled=True, aria_label=""):
 class TestCheckerInit:
     def test_defaults(self):
         checker = Checker()
-        assert "Mozilla" in checker.user_agent
+        assert checker.user_agent is None  # chosen per check from the browser version
         assert checker.attempt_timeout_seconds == 45
+
+    def test_default_user_agent_matches_browser_major_version(self):
+        ua = default_user_agent("143.0.7499.4")
+        assert "Chrome/143.0.0.0 " in ua
+        assert "Headless" not in ua
+
+    @pytest.mark.parametrize("version", [None, "", "garbage", MagicMock()])
+    def test_default_user_agent_falls_back_for_unreadable_version(self, version):
+        assert "Chrome/" in default_user_agent(version)
 
     def test_custom_values(self):
         checker = Checker(user_agent="TestAgent/2", attempt_timeout_seconds=12)
@@ -220,6 +235,35 @@ class TestPageCheckFlow:
         assert click_ok is True
         context.close.assert_awaited_once()
 
+    async def test_successful_click_is_not_overridden_by_rerendered_page(self):
+        # Clicking Add to Cart re-renders the page: the shipping button disappears and
+        # only a "Check nearby stores" button is left. The click already proved the
+        # item is in stock, so the result must describe the button that was clicked.
+        handles = [_clickable_handle("Add to cart")]
+        replacement = _handle("Check nearby stores")
+
+        async def rerender(**kwargs):
+            handles[:] = [replacement]
+
+        handles[0].click = AsyncMock(side_effect=rerender)
+        page = _fake_page()
+        page.query_selector_all = AsyncMock(
+            side_effect=lambda selector: list(handles) if selector == TARGET_SHIPPING else []
+        )
+        (btn_info, click_ok), _ = await _run_page_check(page)
+        assert click_ok is True
+        assert btn_info["text"] == "add to cart"
+
+    async def test_user_agent_follows_browser_version(self):
+        context = MagicMock(
+            add_init_script=AsyncMock(), route=AsyncMock(),
+            new_page=AsyncMock(return_value=_fake_page([_clickable_handle()])), close=AsyncMock(),
+        )
+        browser = MagicMock(new_context=AsyncMock(return_value=context), version="143.0.7499.4")
+        with patch("checker.stealth", MagicMock(apply_stealth_async=AsyncMock())):
+            await Checker()._run_cart_button_check(URL, browser)
+        assert "Chrome/143.0.0.0" in browser.new_context.await_args.kwargs["user_agent"]
+
     async def test_challenge_rendered_after_load_is_blocked(self):
         page = _fake_page([], page_texts=["Loading...", "Robot or human? Please verify you are human"])
         page.wait_for_selector = AsyncMock(side_effect=PlaywrightError("Timeout 10000ms exceeded"))
@@ -306,6 +350,11 @@ class TestIsInStock:
 
     async def test_in_stock_when_click_succeeds(self):
         in_stock, details = await self._checker((_button(), True)).is_in_stock(URL)
+        assert in_stock is True
+        assert "click succeeded" in details
+
+    async def test_in_stock_when_click_succeeds_but_details_unreadable(self):
+        in_stock, details = await self._checker((None, True)).is_in_stock(URL)
         assert in_stock is True
         assert "click succeeded" in details
 

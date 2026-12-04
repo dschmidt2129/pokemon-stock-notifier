@@ -87,10 +87,28 @@ _BLOCKED_DOMAINS = (
     "nr-data.net",
 )
 
-_DEFAULT_USER_AGENT = (
+_USER_AGENT_TEMPLATE = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
 )
+# Only used if the browser's version can't be read.
+_FALLBACK_CHROME_MAJOR = "131"
+
+
+def default_user_agent(browser_version=None):
+    """A desktop Chrome User-Agent matching the running Chromium's major version.
+
+    Headless Chromium's own User-Agent says "HeadlessChrome", so it is replaced. The
+    replacement must claim the *real* version: Chromium still reports it in other
+    places (the Sec-CH-UA request headers, navigator.userAgentData), and a mismatch
+    there is an easy bot signal. Chrome itself reports minor versions as 0.0.0.
+    """
+    major = ""
+    if isinstance(browser_version, str):
+        major = browser_version.split(".", 1)[0]
+    if not major.isdigit():
+        major = _FALLBACK_CHROME_MAJOR
+    return _USER_AGENT_TEMPLATE.format(major=major)
 
 logger = logging.getLogger(__name__)
 stealth = Stealth()
@@ -136,7 +154,9 @@ class Checker:
     def __init__(self, user_agent=None, attempt_timeout_seconds=45):
         # How many checks run at once is limited by the caller (see notifier.py's
         # browser_concurrency semaphore), not by the Checker.
-        self.user_agent = user_agent or _DEFAULT_USER_AGENT
+        # None means "a desktop Chrome User-Agent for the running browser's version",
+        # decided per check (see default_user_agent).
+        self.user_agent = user_agent or None
         self.attempt_timeout_seconds = attempt_timeout_seconds
         self._playwright = None
         self._browser = None
@@ -428,7 +448,7 @@ class Checker:
         btn_info = None
         click_ok = False
         context = await browser.new_context(
-            user_agent=self.user_agent,
+            user_agent=self.user_agent or default_user_agent(getattr(browser, "version", None)),
             viewport={"width": 1280, "height": 720},
         )
         try:
@@ -546,6 +566,10 @@ class Checker:
                     logger.warning("Could not read button data-test values: %s", diag_e)
                 logger.info("Playwright could not find button element for clicking")
             else:
+                # Read the button's details *before* the click test: a successful click
+                # can re-render the page (an "Added" state, a cart dialog), after which
+                # the button may be gone or replaced by a different one.
+                btn_info = await self._read_button_info(element_handle)
                 try:
                     if await self._handle_indicates_out_of_stock(element_handle):
                         logger.info("Button text indicates out-of-stock or alternative; skipping click test")
@@ -584,34 +608,49 @@ class Checker:
 
             logger.info("Button Click Check Result: %s", "Enabled" if click_ok else "Disabled or Not Found")
 
-            # Extract button attributes directly from the Playwright handle —
-            # avoids serialising and parsing the full page HTML.
-            if element_handle:
+            if element_handle and not click_ok:
+                # The click didn't succeed, so the page may still have been settling:
+                # re-evaluate the cart control in its current state. Skipped after a
+                # successful click, which is final; re-reading then could only lose it
+                # or describe a different button.
                 try:
-                    # Re-evaluate the active cart control after any page re-render.
                     _, fresh_handle = await self._select_cart_button_handle(
                         page, cart_selectors
                     )
-                    if fresh_handle:
-                        element_handle = fresh_handle
-                    btn_info = {
-                        "hidden": (await element_handle.get_attribute("hidden")) is not None,
-                        "text": ((await element_handle.inner_text()) or "").strip().lower(),
-                        "aria_label": ((await element_handle.get_attribute("aria-label")) or "").strip(),
-                        "class": ((await element_handle.get_attribute("class")) or ""),
-                        "id": ((await element_handle.get_attribute("id")) or ""),
-                        "data_test": ((await element_handle.get_attribute("data-test")) or ""),
-                        "click_inconclusive": click_inconclusive,
-                    }
-                    logger.info("Button attributes extracted: data-test=%r", btn_info["data_test"])
-                except (AttributeError, PlaywrightError, RuntimeError) as attr_e:
-                    logger.warning("Could not read button attributes from handle: %s", attr_e)
+                except (AttributeError, PlaywrightError, RuntimeError) as select_e:
+                    logger.info("Could not re-evaluate the cart button: %s", select_e)
+                    fresh_handle = None
+                if fresh_handle:
+                    btn_info = await self._read_button_info(fresh_handle) or btn_info
+            if element_handle and btn_info is not None:
+                btn_info["click_inconclusive"] = click_inconclusive
         finally:
             try:
                 await context.close()
             except Exception:
                 logger.debug("Browser context was already closed during cleanup", exc_info=True)
         return btn_info, click_ok
+
+    async def _read_button_info(self, handle):
+        """Read the button's attributes from its Playwright handle, or None if that fails.
+
+        Reading from the handle avoids serialising and parsing the whole page HTML.
+        """
+        try:
+            info = {
+                "hidden": (await handle.get_attribute("hidden")) is not None,
+                "text": ((await handle.inner_text()) or "").strip().lower(),
+                "aria_label": ((await handle.get_attribute("aria-label")) or "").strip(),
+                "class": ((await handle.get_attribute("class")) or ""),
+                "id": ((await handle.get_attribute("id")) or ""),
+                "data_test": ((await handle.get_attribute("data-test")) or ""),
+                "click_inconclusive": False,
+            }
+        except (AttributeError, PlaywrightError, RuntimeError) as attr_e:
+            logger.warning("Could not read button attributes from handle: %s", attr_e)
+            return None
+        logger.info("Button attributes extracted: data-test=%r", info["data_test"])
+        return info
 
     async def _get_target_cart_button_with_timeout(self, url, attempt_timeout_seconds):
         """Run a single Playwright check with a hard timeout, cancelling it if exceeded."""
@@ -745,6 +784,15 @@ class Checker:
             return StockResult(
                 StockStatus.IN_STOCK,
                 f"Found enabled add-to-cart button (click succeeded): {btn_text or aria_label}",
+            )
+
+        if click_ok is True:
+            # The button's details couldn't be read, but the click on it succeeded:
+            # that is the in-stock signal, so don't throw it away.
+            logger.info("Add-to-cart click succeeded (button details unreadable): ITEM IS IN STOCK")
+            return StockResult(
+                StockStatus.IN_STOCK,
+                "Found enabled add-to-cart button (click succeeded; button details could not be read)",
             )
 
         logger.info("No add-to-cart button found")

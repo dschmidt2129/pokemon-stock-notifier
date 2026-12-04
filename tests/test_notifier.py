@@ -552,6 +552,74 @@ def test_validate_config_rejects_unknown_webhook_format():
         validate_config({"webhook_format": "teams"}, products)
 
 
+def test_load_config_accepts_webhook_format_in_any_case(tmp_path):
+    config_file = tmp_path / "config.yml"
+    config_file.write_text(
+        "products:\n  - name: Example\n    url: https://example.com\nwebhook_format: \" Slack \"\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(str(config_file), str(tmp_path / ".env"))
+    assert cfg["webhook_format"] == "slack"
+    validate_config(cfg, build_product_list(cfg))
+
+
+@pytest.mark.parametrize(
+    "cfg, message",
+    [
+        ({"notify_desktop": "false"}, "notify_desktop"),
+        ({"webhook_url": 123}, "webhook_url"),
+        ({"user_agent": ["x"]}, "user_agent"),
+    ],
+)
+def test_validate_config_rejects_wrong_setting_types(cfg, message):
+    products = [{"name": "Example", "url": "https://example.com"}]
+    with pytest.raises(ValueError, match=message):
+        validate_config(cfg, products)
+
+
+def test_validate_config_never_echoes_the_webhook_url():
+    products = [{"name": "Example", "url": "https://example.com"}]
+    with pytest.raises(ValueError) as excinfo:
+        validate_config({"webhook_url": {"secret": "TOKEN"}}, products)
+    assert "TOKEN" not in str(excinfo.value)
+
+
+def _email_env(tmp_path, extra):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "SMTP_SERVER=smtp.example.com\nEMAIL_FROM=a@example.com\nEMAIL_TO=b@example.com\n" + extra,
+        encoding="utf-8",
+    )
+    config_file = tmp_path / "config.yml"
+    config_file.write_text("products:\n  - name: E\n    url: https://example.com\n", encoding="utf-8")
+    cfg = load_config(str(config_file), str(env_file))
+    return cfg, build_product_list(cfg)
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        ("SMTP_PORT=587a\n", "SMTP_PORT"),
+        ("SMTP_PORT=70000\n", "SMTP_PORT"),
+        ("EMAIL_USE_TLS=ture\n", "EMAIL_USE_TLS"),
+        ("EMAIL_USE_SSL=maybe\n", "EMAIL_USE_SSL"),
+    ],
+)
+def test_validate_config_rejects_bad_email_settings_at_startup(tmp_path, extra, message):
+    cfg, products = _email_env(tmp_path, extra)
+    with pytest.raises(ValueError, match=message):
+        validate_config(cfg, products)
+
+
+@pytest.mark.parametrize(
+    "extra", ["SMTP_PORT=465\n", "SMTP_PORT=\n", "EMAIL_USE_TLS=no\nEMAIL_USE_SSL=\n", ""]
+)
+def test_validate_config_accepts_good_or_empty_email_settings(tmp_path, extra):
+    cfg, products = _email_env(tmp_path, extra)
+    validate_config(cfg, products)
+    assert cfg["email"].get("smtp_port") != ""  # empty means "use the default"
+
+
 def test_render_email_body_fills_known_placeholders():
     body = render_email_body("{product_name} is back: {url}", "ETB", "https://x.example")
     assert body == "ETB is back: https://x.example"

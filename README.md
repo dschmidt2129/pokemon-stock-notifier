@@ -66,8 +66,9 @@ Developed and tested with Python 3.14.
    ```
 
 The config is validated at startup; a missing product `url`, a malformed product entry, an
-invalid number or an incomplete email section stops the program with an error explaining
-what to fix.
+invalid number, a quoted `true`/`false`, or an incomplete or invalid email setting (such as a
+non-numeric `SMTP_PORT` or a misspelled `EMAIL_USE_TLS`) stops the program with an error
+explaining what to fix, instead of failing later when an alert is sent.
 
 ## Configuration (`config.yml`)
 
@@ -82,8 +83,8 @@ what to fix.
 | `browser_concurrency` | `2` | How many products are checked at the same time. Each one opens its own browser context and renderer processes, so raise it only after measuring memory use. |
 | `notify_desktop` | `true` | Show a desktop notification. If that fails (e.g. no desktop session), the alert is printed to the console instead. |
 | `webhook_url` | `""` | Leave empty and set `WEBHOOK_URL` in `.env` instead, to keep it private. See [Webhook notifications](#webhook-notifications). |
-| `webhook_format` | `discord` | Payload format for `webhook_url`: `discord`, `slack`, or `json` (generic). |
-| `user_agent` | `""` | User-Agent for the browser. Empty uses a built-in desktop Chrome User-Agent. |
+| `webhook_format` | `discord` | Payload format for `webhook_url`: `discord`, `slack`, or `json` (generic). Not case-sensitive. |
+| `user_agent` | `""` | User-Agent for the browser. Empty uses a desktop Chrome User-Agent with the installed Chromium's version, so it matches what the browser reports elsewhere. A custom value should claim the same Chrome version, or it is an easy bot signal. |
 | `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. |
 
 `config.yml`, `.env` and a relative `state_file` are always looked up in the project folder

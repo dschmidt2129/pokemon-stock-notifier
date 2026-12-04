@@ -118,13 +118,24 @@ def load_email_env_config(path=".env", dotenv=None):
         "to": env.get("EMAIL_TO"),
         "subject_prefix": env.get("EMAIL_SUBJECT_PREFIX"),
         "body": env.get("EMAIL_BODY"),
-        "use_tls": parse_env_bool(env.get("EMAIL_USE_TLS")),
-        "use_ssl": parse_env_bool(env.get("EMAIL_USE_SSL")),
+        "use_tls": _env_bool_setting(env.get("EMAIL_USE_TLS")),
+        "use_ssl": _env_bool_setting(env.get("EMAIL_USE_SSL")),
     }
 
     if any(email_cfg.get(key) for key in ("smtp_server", "username", "password", "from", "to")):
-        return {"email": {k: v for k, v in email_cfg.items() if v is not None}}
+        # An empty value (e.g. "SMTP_PORT=") means "not set", so the default applies.
+        return {"email": {k: v for k, v in email_cfg.items() if v not in (None, "")}}
     return {}
+
+
+def _env_bool_setting(value):
+    """A .env true/false setting: the parsed bool, None if unset or empty, or the raw
+    text if it isn't a recognised boolean, so validate_config can report the typo
+    instead of the default being used silently."""
+    if value is None or not str(value).strip():
+        return None
+    parsed = parse_env_bool(value)
+    return value if parsed is None else parsed
 
 
 def load_webhook_env_config(path=".env", dotenv=None):
@@ -169,6 +180,9 @@ def load_config(path="config.yml", env_path=".env"):
             "the .env file to keep it private",
             path,
         )
+    # Accept "Discord", " slack " etc. in config.yml, as .env's WEBHOOK_FORMAT already does.
+    if isinstance(cfg.get("webhook_format"), str):
+        cfg["webhook_format"] = cfg["webhook_format"].strip().lower()
     # Read .env once and share it. .env / environment values take precedence over config.yml.
     dotenv = load_dotenv(env_path)
     cfg.update(load_webhook_env_config(env_path, dotenv))
@@ -281,6 +295,16 @@ def validate_config(cfg, products):
             "state_file must be a file path (or \"\" to disable saving stock state)"
         )
 
+    notify_desktop = cfg.get("notify_desktop")
+    if notify_desktop is not None and not isinstance(notify_desktop, bool):
+        # A quoted "false" is a non-empty string, which would turn popups *on*.
+        raise ValueError("notify_desktop must be true or false (without quotes)")
+
+    for key in ("webhook_url", "user_agent"):
+        # The value itself is never put in the message: webhook_url is a secret.
+        if cfg.get(key) is not None and not isinstance(cfg[key], str):
+            raise ValueError(f"{key} must be text")
+
     webhook_format = cfg.get("webhook_format")
     if webhook_format is not None and webhook_format not in WEBHOOK_FORMATS:
         raise ValueError(
@@ -306,3 +330,29 @@ def validate_config(cfg, products):
         raise ValueError(
             "Email config is incomplete. Add the following fields: " + ", ".join(missing)
         )
+
+    # Checked now rather than when the first alert is emailed, which may be exactly when
+    # the webhook has failed and email is the only way left to reach you.
+    port = email_cfg.get("smtp_port")
+    if port not in (None, "") and _parse_port(port) is None:
+        raise ValueError(
+            f"SMTP_PORT must be a whole number from 1 to 65535 (got {port!r})"
+        )
+    for key, env_key in (("use_tls", "EMAIL_USE_TLS"), ("use_ssl", "EMAIL_USE_SSL")):
+        value = email_cfg.get(key)
+        if value is not None and not isinstance(value, bool):
+            raise ValueError(
+                f"{env_key} must be true or false (also accepted: yes/no, on/off, 1/0); "
+                f"got {value!r}"
+            )
+
+
+def _parse_port(value):
+    """The port number in ``value`` (an int, or text from .env), or None if invalid."""
+    if isinstance(value, bool):
+        return None
+    try:
+        port = int(str(value).strip())
+    except ValueError:
+        return None
+    return port if 1 <= port <= 65535 else None
