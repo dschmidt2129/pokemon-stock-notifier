@@ -7,6 +7,7 @@ is alerted again immediately, ignoring the cooldown.
 The file is JSON, written atomically (temp file + rename) so a crash mid-write can't
 corrupt it. A missing, unreadable or malformed file just means starting fresh.
 """
+import errno
 import json
 import logging
 import os
@@ -123,12 +124,24 @@ class StateLock:
         self._fd = None
 
     def acquire(self):
-        """Take the lock, or raise StateLockedError if another process holds it."""
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        """Take the lock, or raise StateLockedError if another process holds it (or the
+        lock file can't be created)."""
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError as exc:
+            raise StateLockedError(
+                f"Could not create the lock file {self.path} ({exc.strerror or exc}). "
+                "Check that the folder exists and is writable, or set state_file to a "
+                "path in one that is."
+            ) from None
         try:
             _lock_fd(fd)
-        except OSError:
+        except OSError as exc:
             os.close(fd)
+            if not _is_lock_conflict(exc):
+                raise StateLockedError(
+                    f"Could not lock {self.path} ({exc.strerror or exc})"
+                ) from None
             raise StateLockedError(
                 f"Another copy of the notifier is already running with this state file "
                 f"(locked: {self.path}). Stop it first, or give this copy its own state_file."
@@ -154,6 +167,18 @@ class StateLock:
 
     def __exit__(self, *exc_info):
         self.release()
+
+
+def _is_lock_conflict(exc):
+    """True if a failed lock attempt means another process holds the lock (as opposed
+    to some other I/O problem). Windows reports EACCES/EDEADLOCK, POSIX EWOULDBLOCK."""
+    return exc.errno in {
+        errno.EACCES,
+        errno.EAGAIN,
+        getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+        getattr(errno, "EDEADLOCK", errno.EDEADLK),
+        errno.EDEADLK,
+    }
 
 
 if os.name == "nt":

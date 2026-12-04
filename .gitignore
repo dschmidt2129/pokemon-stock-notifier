@@ -4,6 +4,8 @@
 stock_state.json
 stock_state.json.tmp
 stock_state.json.lock
+# Single-copy lock used when state_file is "" (otherwise <state_file>.lock)
+notifier.lock
 
 # Notifier log file and its rotated copies (notifier.log is also covered by *.log)
 notifier.log

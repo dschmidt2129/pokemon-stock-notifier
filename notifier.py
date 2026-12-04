@@ -16,7 +16,12 @@ from backends import (
     notify_email,
     notify_webhook,
 )
-from checker import DEFAULT_BLOCKED_RETRY_DELAY, Checker, StockStatus
+from checker import (
+    DEFAULT_BLOCKED_RETRY_DELAY,
+    BrowserUnavailableError,
+    Checker,
+    StockStatus,
+)
 from config import (
     DEFAULT_LOG_FILE,
     DEFAULT_STATE_FILE,
@@ -36,21 +41,57 @@ LOG_FILE_BACKUPS = 3
 DEFAULT_JITTER_PERCENT = 15
 
 
+class _StartupBuffer(logging.Handler):
+    """Holds WARNING+ records logged before the log file is set up (config warnings
+    such as an unknown setting), so apply_logging_config can write them to the file."""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+_startup_buffer = None
+
+
 def configure_logging(level=logging.INFO):
     """Set up console logging. Called by the entry point only, so importing this module
     (e.g. from tests or another script) never changes the importer's logging setup."""
+    global _startup_buffer
     logging.basicConfig(level=level, format=LOG_FORMAT)
+    _startup_buffer = _StartupBuffer()
+    logging.getLogger().addHandler(_startup_buffer)
+
+
+def _take_startup_records():
+    """Stop buffering startup records and return them."""
+    global _startup_buffer
+    if _startup_buffer is None:
+        return []
+    logging.getLogger().removeHandler(_startup_buffer)
+    records, _startup_buffer = _startup_buffer.records, None
+    return records
 
 
 def apply_logging_config(cfg):
     """Apply the log_level and log_file settings once the config is loaded.
 
+    log_level applies to this project's own loggers. Other libraries stay at INFO (or
+    the chosen level, if higher), so DEBUG shows the checker's step-by-step detail
+    without burying it under urllib3/asyncio internals.
+
     The log file rotates at about 1 MB, keeping 3 old files, so a notifier left running
     for weeks keeps a history of alerts and errors without filling the disk. Webhook
     URLs are masked in it like everywhere else (install_log_redaction works per record).
     """
+    level = getattr(logging, str(cfg.get("log_level") or "INFO").upper())
     root = logging.getLogger()
-    root.setLevel(getattr(logging, str(cfg.get("log_level") or "INFO").upper()))
+    root.setLevel(max(level, logging.INFO))
+    for name in PROJECT_LOGGERS:
+        logging.getLogger(name).setLevel(level)
+    startup_records = _take_startup_records()
     log_file = cfg.get("log_file", DEFAULT_LOG_FILE)
     if not log_file:
         return
@@ -61,7 +102,33 @@ def apply_logging_config(cfg):
         path, maxBytes=LOG_FILE_MAX_BYTES, backupCount=LOG_FILE_BACKUPS, encoding="utf-8", delay=True
     )
     handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    # Warnings from loading the config (unknown settings, store warnings) were logged
+    # before this file existed; write them to it too, so the file has the whole story.
+    for record in startup_records:
+        handler.handle(record)
     root.addHandler(handler)
+
+
+BLOCKED_PAUSE_BASE_SECONDS = 5 * 60
+BLOCKED_PAUSE_MAX_SECONDS = 60 * 60
+# Lock file used when no state file is configured (one notifier per project folder).
+INSTANCE_LOCK_NAME = "notifier"
+# Loggers of this project: log_level applies to these only (see apply_logging_config).
+PROJECT_LOGGERS = ("notifier", "__main__", "checker", "backends", "config", "state")
+
+
+def _monotonic():
+    """time.monotonic, behind a name tests can patch without touching asyncio's clock."""
+    return time.monotonic()
+
+
+def blocked_pause_seconds(blocked_rounds):
+    """How long to stop checking a product the retailer blocked ``blocked_rounds`` rounds
+    in a row: 5 minutes, doubling each time, capped at 1 hour. Loading the page again
+    and again from a client already flagged as a bot tends to make the block last."""
+    if blocked_rounds <= 0:
+        return 0
+    return min(BLOCKED_PAUSE_BASE_SECONDS * 2 ** (blocked_rounds - 1), BLOCKED_PAUSE_MAX_SECONDS)
 
 
 def jittered_interval(interval, percent, rng=None):
@@ -108,8 +175,15 @@ async def send_alerts(
     webhook_format="discord",
     email_cfg=None,
     email_enabled=False,
+    webhook_lock=None,
 ):
     """Send the in-stock alert for one product.
+
+    ``webhook_lock`` (an asyncio.Lock shared by every alert of a run) makes webhook
+    posts go out one at a time while desktop and email stay concurrent. Discord accepts
+    only a few messages per webhook every couple of seconds: posted all at once, a burst
+    of restocks gets rate-limited, every request waits the same retry delay and they
+    collide again until they give up. One at a time, each one waits its turn instead.
 
     The webhook (Discord by default) is the primary remote channel; email is the
     fallback, sent only if the webhook fails, or if no webhook is configured.
@@ -138,7 +212,12 @@ async def send_alerts(
 
     if webhook_url:
         payload = build_webhook_payload(webhook_format, title, details, url, name)
-        if await asyncio.to_thread(notify_webhook, webhook_url, payload):
+        if webhook_lock is None:
+            sent = await asyncio.to_thread(notify_webhook, webhook_url, payload)
+        else:
+            async with webhook_lock:
+                sent = await asyncio.to_thread(notify_webhook, webhook_url, payload)
+        if sent:
             return True
         if not email_enabled:
             logger.error(
@@ -443,6 +522,8 @@ async def main():
             except Exception as exc:  # noqa: BLE001 - isolate failures per product
                 return product, None, exc
 
+    webhook_lock = asyncio.Lock()
+
     async def _deliver(product, result):
         """send_alerts for one product; False (never an exception) if it failed."""
         try:
@@ -455,24 +536,39 @@ async def main():
                 webhook_format=webhook_format,
                 email_cfg=email_cfg,
                 email_enabled=email_enabled,
+                webhook_lock=webhook_lock,
             )
         except Exception:  # one failed alert must not stop the loop
             logger.exception("Sending notifications failed for %s", product["name"])
             return False
 
-    # Only one notifier may use a state file at a time (two would overwrite each
-    # other's state and send every alert twice).
-    state_lock = StateLock(state_file).acquire() if state_file else None
+    # Products the retailer keeps blocking are paused for a while (see
+    # blocked_pause_seconds): consecutive blocked rounds and when checks may resume.
+    # Uses the monotonic clock: in memory only, and immune to clock changes.
+    blocked_rounds = dict.fromkeys(urls, 0)
+    paused_until = dict.fromkeys(urls, 0.0)
+
+    # Only one notifier may run at a time per state file (two would overwrite each
+    # other's state); without a state file, one per project folder. Either way two
+    # copies would send every alert twice.
+    lock_target = state_file or str(resolve_path(INSTANCE_LOCK_NAME))
+    state_lock = StateLock(lock_target).acquire()
     try:
+        # Fail now, with instructions, if Chromium can't start (e.g. not installed),
+        # instead of reporting every product as "unknown" every round.
+        await checker.start()
         last_in_stock, last_notification_time = load_state(state_file, urls)
         saved_state = (dict(last_in_stock), dict(last_notification_time))
 
         while True:
             # Cap each round so a hung check cannot block the loop forever, and rotate
             # the order so the same products aren't always the ones cut off.
-            results = await run_round(
-                rotated(products, round_number), _check, per_round_timeout
-            )
+            due = [
+                product
+                for product in rotated(products, round_number)
+                if _monotonic() >= paused_until[product["url"]]
+            ]
+            results = await run_round(due, _check, per_round_timeout) if due else []
             round_number += 1
 
             pending_alerts = []  # (product, result, now) to send once all are processed
@@ -483,6 +579,21 @@ async def main():
                 if exc is not None:
                     logger.error("Error checking %s: %s", name, exc, exc_info=exc)
                     continue
+
+                if result.status is StockStatus.BLOCKED:
+                    blocked_rounds[url] += 1
+                    pause = blocked_pause_seconds(blocked_rounds[url])
+                    paused_until[url] = _monotonic() + pause
+                    logger.warning(
+                        "%s was blocked by the retailer %d round(s) in a row; pausing its "
+                        "checks for %d min so the block can clear",
+                        name,
+                        blocked_rounds[url],
+                        pause // 60,
+                    )
+                elif blocked_rounds[url]:
+                    logger.info("%s is no longer blocked; checking it every round again", name)
+                    blocked_rounds[url] = 0
 
                 logger.info(
                     "checking stock for item: %s url=%s - status=%s, details=%s",
@@ -517,8 +628,9 @@ async def main():
                     continue
                 last_in_stock[url] = next_stock_state(result.status, last_in_stock[url])
 
-            # Send this round's alerts at the same time, so one slow delivery (a Discord
-            # rate-limit wait, a slow mail server) doesn't hold up the others.
+            # Send this round's alerts at the same time, so one slow delivery (a slow mail
+            # server, say) doesn't hold up the others; webhook posts still go out one at
+            # a time (see send_alerts' webhook_lock).
             deliveries = await asyncio.gather(
                 *(_deliver(product, result) for product, result, _ in pending_alerts)
             )
@@ -570,7 +682,7 @@ def cli(argv=None):
             return 0 if asyncio.run(run_test_alert()) else 1
         asyncio.run(main())
         return 0
-    except (ConfigError, StateLockedError) as exc:
+    except (ConfigError, StateLockedError, BrowserUnavailableError) as exc:
         logger.error("%s", exc)
         return 2
     except KeyboardInterrupt:

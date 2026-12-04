@@ -17,6 +17,10 @@ class StockStatus(str, Enum):
     BLOCKED = "blocked"
 
 
+class BrowserUnavailableError(RuntimeError):
+    """Chromium could not be started (most often: not installed for this Playwright)."""
+
+
 @dataclass(frozen=True)
 class StockResult:
     status: StockStatus
@@ -306,6 +310,28 @@ class Checker:
     async def aclose(self):
         """Tear down every browser/Playwright instance. Call on process shutdown."""
         await self._reset_browser()
+
+    async def start(self, timeout=60):
+        """Launch the shared browser now, so a browser that can't start is reported at
+        startup instead of as an 'unknown' result for every product, every round.
+
+        Raises BrowserUnavailableError with instructions. The browser stays running
+        for the first round.
+        """
+        try:
+            browser = await asyncio.wait_for(self._acquire_browser(), timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 - every launch failure gets the same advice
+            text = str(exc)
+            if "Executable doesn't exist" in text or "playwright install" in text:
+                raise BrowserUnavailableError(
+                    "Chromium for Playwright isn't installed (or doesn't match this "
+                    "Playwright version). With the venv active, run: "
+                    "python -m playwright install chromium"
+                ) from None
+            raise BrowserUnavailableError(
+                f"Could not start Chromium: {type(exc).__name__}: {text.splitlines()[0] if text else ''}"
+            ) from exc
+        await self._release_browser(browser)
 
     def _button_is_visible(self, button):
         logger.debug("Checking button visibility")
@@ -836,16 +862,16 @@ class Checker:
             logger.debug("Playwright click indicated the button is enabled: ITEM IS IN STOCK")
             return StockResult(
                 StockStatus.IN_STOCK,
-                f"Found enabled add-to-cart button (click succeeded): {btn_text or aria_label}",
+                f"Add-to-cart button is usable: {btn_text or aria_label}",
             )
 
         if click_ok is True:
             # The button's details couldn't be read, but the click on it succeeded:
             # that is the in-stock signal, so don't throw it away.
-            logger.debug("Add-to-cart click succeeded (button details unreadable): ITEM IS IN STOCK")
+            logger.debug("Trial click succeeded (button details unreadable): ITEM IS IN STOCK")
             return StockResult(
                 StockStatus.IN_STOCK,
-                "Found enabled add-to-cart button (click succeeded; button details could not be read)",
+                "Add-to-cart button is usable (its label could not be read)",
             )
 
         logger.debug("No add-to-cart button found")

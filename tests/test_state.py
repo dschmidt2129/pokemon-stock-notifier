@@ -105,6 +105,13 @@ def test_state_lock_is_exclusive_and_released(tmp_path):
     first.release()  # releasing twice is harmless
 
 
+def test_state_lock_in_missing_folder_explains_instead_of_crashing(tmp_path):
+    lock = StateLock(tmp_path / "no-such-folder" / "stock_state.json")
+    with pytest.raises(StateLockedError, match="Could not create the lock file") as excinfo:
+        lock.acquire()
+    assert "already running" not in str(excinfo.value)
+
+
 def test_save_failure_is_reported_not_raised(tmp_path, caplog):
     path = tmp_path / "missing-dir" / "state.json"  # parent doesn't exist
     with caplog.at_level("WARNING"):

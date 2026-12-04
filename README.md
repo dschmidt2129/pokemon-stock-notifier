@@ -77,11 +77,20 @@ the closest valid name.
 ### Running
 
 - Stop the notifier with **Ctrl+C**; it closes the browser and exits quietly.
-- Only one copy can run per `state_file`. A second copy started with the same one exits
-  straight away with an error (two copies would overwrite each other's state and send
-  every alert twice). The lock is released when the process ends, even after a crash.
+- Only one copy can run per `state_file` (or, with `state_file: ""`, per project folder).
+  A second copy exits straight away with an error (two copies would overwrite each other's
+  state and send every alert twice). The lock is released when the process ends, even
+  after a crash.
+- Chromium is started once at startup. If it can't start (most often because it isn't
+  installed for the current Playwright version), the notifier exits straight away and
+  says to run `python -m playwright install chromium`, instead of reporting every product
+  as `unknown`.
+- A product the retailer blocks (`blocked` on every attempt) is paused for 5 minutes, then
+  10, 20, 40, up to 60 minutes while the blocks continue, since reloading the page from a
+  client already flagged as a bot tends to extend the block. It is checked every round
+  again as soon as a check gets through. Other products are unaffected.
 - Exit codes: `0` normal end, `1` a [test alert](#testing-your-alerts) failed, `2` a config
-  problem or a second copy, `130` stopped with Ctrl+C.
+  problem, a second copy, or Chromium can't start, `130` stopped with Ctrl+C.
 
 ## Configuration (`config.yml`)
 
@@ -101,7 +110,7 @@ the closest valid name.
 | `webhook_format` | `discord` | Payload format for `webhook_url`: `discord`, `slack`, or `json` (generic). Not case-sensitive. |
 | `user_agent` | `""` | User-Agent for the browser. Empty uses a desktop Chrome User-Agent with the installed Chromium's version, so it matches what the browser reports elsewhere. A custom value should claim the same Chrome version, or it is an easy bot signal. |
 | `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. Only one running notifier can use a state file at a time (see [Running](#running)). |
-| `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. At `INFO` each check is one line; `DEBUG` adds the checker's step-by-step detail (buttons found, click test, timings) for diagnosing detection problems. |
+| `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. At `INFO` each check is one line; `DEBUG` adds the checker's step-by-step detail (buttons found, click test, timings) for diagnosing detection problems. It applies to the notifier's own messages; other libraries stay at `INFO` so their internals don't bury that detail. |
 | `log_file` | `notifier.log` | Also write the log to this file, rotated at about 1 MB with 3 old copies kept (`notifier.log.1` …). `""` logs to the console only. Git-ignored; webhook URLs are masked in it too. |
 
 `config.yml`, `.env` and a relative `state_file` are always looked up in the project folder
@@ -224,8 +233,9 @@ product goes out of stock in the meantime, the pending retry is dropped; a later
 is alerted straight away.
 
 When several products restock in the same round, their alerts are sent at the same time,
-so one slow delivery (a Discord rate-limit wait, a slow mail server) doesn't delay the
-others.
+so one slow delivery (a slow mail server, say) doesn't delay the others. Webhook posts are
+the exception: they go out one at a time, because Discord rate-limits a burst of messages
+to one webhook, and posts sent all at once would keep colliding until they gave up.
 
 ## Testing your alerts
 

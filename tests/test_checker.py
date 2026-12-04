@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from checker import (
+    BrowserUnavailableError,
     Checker,
     PlaywrightError,
     StockStatus,
@@ -400,12 +401,14 @@ class TestCheckResults:
     async def test_in_stock_when_click_succeeds(self):
         result = await self._checker((_button(), True)).check(URL)
         assert result.status is StockStatus.IN_STOCK
-        assert "click succeeded" in result.details
+        assert result.details == "Add-to-cart button is usable: add to cart"
+        assert "click" not in result.details  # nothing is clicked (trial click only)
 
     async def test_in_stock_when_click_succeeds_but_details_unreadable(self):
         result = await self._checker((None, True)).check(URL)
         assert result.status is StockStatus.IN_STOCK
-        assert "click succeeded" in result.details
+        assert "button is usable" in result.details
+        assert "click" not in result.details
 
     @pytest.mark.parametrize(
         "outcome, expected",
@@ -615,6 +618,32 @@ class TestBrowserRecovery:
         assert len(drivers) == 3
         for driver in drivers:
             driver.stop.assert_awaited_once()
+
+    async def test_start_reports_missing_chromium_with_install_instructions(self):
+        driver = MagicMock(stop=AsyncMock())
+        driver.chromium.launch = AsyncMock(
+            side_effect=PlaywrightError("BrowserType.launch: Executable doesn't exist at C:\\x\\chrome.exe")
+        )
+        checker = Checker()
+        with patch("checker.async_playwright", return_value=MagicMock(start=AsyncMock(return_value=driver))):
+            with pytest.raises(BrowserUnavailableError, match="playwright install chromium"):
+                await checker.start()
+        driver.stop.assert_awaited_once()
+
+    async def test_start_reports_other_launch_failures(self):
+        driver = MagicMock(stop=AsyncMock())
+        driver.chromium.launch = AsyncMock(side_effect=PlaywrightError("spawn EACCES\nmore detail"))
+        checker = Checker()
+        with patch("checker.async_playwright", return_value=MagicMock(start=AsyncMock(return_value=driver))):
+            with pytest.raises(BrowserUnavailableError, match="Could not start Chromium: .*spawn EACCES$"):
+                await checker.start()
+
+    async def test_start_leaves_the_browser_running_and_unused(self):
+        checker, launched = _checker_with_fake_launches()
+        await checker.start()
+        assert len(launched) == 1
+        assert checker._browser is launched[0]
+        assert checker._browser_users == {}  # released: not counted as in use
 
     async def test_aclose_closes_current_and_retired_browsers(self):
         checker = Checker()

@@ -5,15 +5,17 @@ import pytest
 import asyncio
 import os
 import threading
+import time as time_module
 
 import notifier
 from state import StateLock, StateLockedError
 
-from checker import StockResult, StockStatus
+from checker import BrowserUnavailableError, StockResult, StockStatus
 from config import ConfigError, build_product_list, load_config, parse_dotenv_line, validate_config
 from notifier import (
     alert_retry_delay,
     apply_logging_config,
+    blocked_pause_seconds,
     cli,
     jittered_interval,
     main,
@@ -161,7 +163,20 @@ class _StopLoop(Exception):
     pass
 
 
-async def _run_main(cfg, statuses, times, rounds, alert_error=None, alert_results=None):
+def _temp_instance_lock(lock_name=None):
+    """Point the no-state-file instance lock at ``lock_name`` or a fresh temp folder,
+    never the project folder (so the tests run even while a real notifier is running)."""
+    import tempfile
+
+    return patch(
+        "notifier.INSTANCE_LOCK_NAME", lock_name or os.path.join(tempfile.mkdtemp(), "notifier")
+    )
+
+
+async def _run_main(
+    cfg, statuses, times, rounds, alert_error=None, alert_results=None, lock_name=None,
+    seconds_per_round=0,
+):
     """Run notifier.main() for ``rounds`` rounds with a fake checker.
 
     ``statuses`` maps product URL to the list of results per round (a StockStatus, or an
@@ -175,7 +190,7 @@ async def _run_main(cfg, statuses, times, rounds, alert_error=None, alert_result
             raise outcome
         return StockResult(outcome, f"{outcome.value} details")
 
-    checker = MagicMock(check=AsyncMock(side_effect=check), aclose=AsyncMock())
+    checker = MagicMock(check=AsyncMock(side_effect=check), aclose=AsyncMock(), start=AsyncMock())
     rounds_done = 0
 
     # time.time is one function shared by every module (notifier, state, ...), so the
@@ -195,12 +210,14 @@ async def _run_main(cfg, statuses, times, rounds, alert_error=None, alert_result
          patch("notifier.Checker", return_value=checker), \
          patch("notifier.install_log_redaction"), \
          patch("notifier.apply_logging_config"), \
+         _temp_instance_lock(lock_name), \
          patch(
              "notifier.send_alerts",
              AsyncMock(side_effect=alert_error or (list(alert_results) if alert_results else None),
                        return_value=True),
          ) as alerts, \
          patch("notifier.time.time", side_effect=clock), \
+         patch("notifier._monotonic", side_effect=lambda: rounds_done * seconds_per_round), \
          patch("notifier.asyncio.sleep", side_effect=fake_sleep):
         with pytest.raises(_StopLoop):
             await main()
@@ -798,16 +815,78 @@ async def test_main_sleep_between_rounds_is_jittered():
             raise _StopLoop
 
         checker = MagicMock(
-            check=AsyncMock(return_value=StockResult(OUT, "x")), aclose=AsyncMock()
+            check=AsyncMock(return_value=StockResult(OUT, "x")), aclose=AsyncMock(), start=AsyncMock()
         )
         with patch("notifier.load_config", return_value=cfg), \
              patch("notifier.Checker", return_value=checker), \
              patch("notifier.install_log_redaction"), \
              patch("notifier.apply_logging_config"), \
+             _temp_instance_lock(), \
              patch("notifier.asyncio.sleep", side_effect=record_sleep):
             with pytest.raises(_StopLoop):
                 await main()
     assert sleeps == [pytest.approx(110)]
+
+
+async def test_webhook_posts_go_out_one_at_a_time_while_alerts_run_concurrently():
+    # Three alerts sent at once share one webhook lock: their webhook posts must never
+    # overlap (a burst would be rate-limited by Discord), but all are delivered.
+    import threading as _threading
+
+    active = 0
+    peak = 0
+    guard = _threading.Lock()
+
+    def slow_webhook(url, payload):
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+        time_module.sleep(0.05)
+        with guard:
+            active -= 1
+        return True
+
+    lock = asyncio.Lock()
+    with patch("notifier.notify_webhook", side_effect=slow_webhook):
+        results = await asyncio.gather(*(
+            send_alerts(name=f"P{i}", url="https://t.co/x", details="d",
+                        webhook_url="https://discord.example/hook", webhook_lock=lock)
+            for i in range(3)
+        ))
+    assert results == [True, True, True]
+    assert peak == 1
+
+
+def test_blocked_pause_doubles_and_is_capped():
+    assert blocked_pause_seconds(0) == 0
+    assert [blocked_pause_seconds(n) for n in range(1, 6)] == [300, 600, 1200, 2400, 3600]
+    assert blocked_pause_seconds(20) == 3600
+
+
+async def test_main_pauses_a_blocked_product_then_resumes():
+    # 200s pass per round. Round 1 (t=0): 'a' blocked -> paused until 300. Round 2
+    # (t=200): still paused, not checked. Round 3 (t=400): checked again.
+    alerts, checker = await _run_main(
+        _cfg("a", "b"), {"a": [BLOCKED, IN], "b": [OUT, OUT, OUT]}, [0, 1, 2, 3, 4, 5],
+        rounds=3, seconds_per_round=200,
+    )
+    checked = [call.args[0] for call in checker.check.await_args_list]
+    assert checked.count(_url("a")) == 2
+    assert checked.count(_url("b")) == 3  # other products are unaffected
+    assert alerts.await_count == 1  # 'a' was in stock once it was checked again
+
+
+async def test_main_checks_the_browser_before_the_first_round():
+    alerts, checker = await _run_main(_cfg("a"), {"a": [IN]}, [0], rounds=1)
+    checker.start.assert_awaited_once()
+
+
+async def test_main_without_state_file_still_allows_only_one_copy(tmp_path):
+    lock_name = str(tmp_path / "notifier")
+    with StateLock(lock_name):
+        with pytest.raises(StateLockedError):
+            await _run_main(_cfg("a"), {"a": [IN]}, [0], rounds=1, lock_name=lock_name)
 
 
 def test_jittered_interval_stays_within_range():
@@ -829,7 +908,12 @@ async def test_main_refuses_a_state_file_already_in_use(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "error", [ConfigError("SMTP_PORT must be a whole number"), StateLockedError("Another copy")]
+    "error",
+    [
+        ConfigError("SMTP_PORT must be a whole number"),
+        StateLockedError("Another copy"),
+        BrowserUnavailableError("run: python -m playwright install chromium"),
+    ],
 )
 def test_cli_shows_user_errors_as_one_line(error, caplog):
     with patch("notifier.configure_logging"), \
@@ -884,7 +968,9 @@ def test_apply_logging_config_sets_level_and_rotating_file(tmp_path):
         apply_logging_config({"log_level": "debug", "log_file": str(log_file)})
         apply_logging_config({"log_level": "debug", "log_file": str(log_file)})  # no duplicate
         added = [h for h in root.handlers if h not in old_handlers]
-        assert root.level == logging.DEBUG
+        # DEBUG for this project's loggers only; other libraries stay at INFO.
+        assert logging.getLogger("checker").level == logging.DEBUG
+        assert root.level == logging.INFO
         assert len(added) == 1 and isinstance(added[0], RotatingFileHandler)
         logging.getLogger("notifier").warning("hello file")
         added[0].flush()
@@ -895,6 +981,36 @@ def test_apply_logging_config_sets_level_and_rotating_file(tmp_path):
                 root.removeHandler(handler)
                 handler.close()
         root.setLevel(old_level)
+        for name in notifier.PROJECT_LOGGERS:
+            logging.getLogger(name).setLevel(logging.NOTSET)
+
+
+def test_startup_warnings_are_written_to_the_log_file(tmp_path):
+    import logging
+
+    root = logging.getLogger()
+    old_level, old_handlers = root.level, list(root.handlers)
+    log_file = tmp_path / "notifier.log"
+    try:
+        notifier.configure_logging()
+        logging.getLogger("config").warning("Unknown setting 'notify_dekstop' is ignored")
+        logging.getLogger("config").info("not a warning: not buffered")
+        apply_logging_config({"log_file": str(log_file)})
+        for handler in root.handlers:
+            handler.flush()
+        text = log_file.read_text(encoding="utf-8")
+        assert "Unknown setting 'notify_dekstop'" in text
+        assert "not buffered" not in text
+        assert notifier._startup_buffer is None  # buffering stops once the file exists
+    finally:
+        notifier._take_startup_records()
+        for handler in root.handlers[:]:
+            if handler not in old_handlers:
+                root.removeHandler(handler)
+                handler.close()
+        root.setLevel(old_level)
+        for name in notifier.PROJECT_LOGGERS:
+            logging.getLogger(name).setLevel(logging.NOTSET)
 
 
 def test_apply_logging_config_empty_log_file_adds_no_handler():
@@ -907,6 +1023,8 @@ def test_apply_logging_config_empty_log_file_adds_no_handler():
         assert root.handlers == old_handlers
     finally:
         root.setLevel(old_level)
+        for name in notifier.PROJECT_LOGGERS:
+            logging.getLogger(name).setLevel(logging.NOTSET)
 
 
 @pytest.mark.parametrize(
