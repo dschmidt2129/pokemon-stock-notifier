@@ -50,5 +50,5 @@ products:
 interval_seconds: 1
 check_delay_seconds: 0
 notify_desktop: true
-webhook_url: ""  # set to your webhook URL (Discord, Slack, IFTTT, etc.) to receive JSON payloads
+webhook_url: ""  # URL that accepts a generic JSON POST (see README); Discord/Slack webhooks reject this payload
 user_agent: ""  # optional custom User-Agent header
