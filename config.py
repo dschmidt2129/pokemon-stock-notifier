@@ -1,3 +1,4 @@
+import difflib
 import logging
 import os
 import re
@@ -29,6 +30,49 @@ PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_STATE_FILE = "stock_state.json"
 # Stores whose add-to-cart buttons checker.py knows how to find.
 SUPPORTED_STORE_DOMAINS = ("target.com", "walmart.com")
+# Supported stores whose detection is known not to work reliably yet, with the reason.
+UNRELIABLE_STORE_DOMAINS = {
+    "walmart.com": (
+        "Walmart detection isn't working reliably yet (because of how Walmart loads its "
+        "pages), so this product will usually come back 'unknown' and may never be "
+        "reported in stock"
+    ),
+}
+
+# Every setting config.yml may contain, for the "unknown setting" warning.
+KNOWN_SETTINGS = (
+    "products",
+    "interval_seconds",
+    "interval_jitter_percent",
+    "stock_notification_cooldown_minutes",
+    "checker_attempt_timeout_seconds",
+    "checker_max_attempts",
+    "checker_retry_delay_seconds",
+    "checker_blocked_retry_delay_seconds",
+    "browser_concurrency",
+    "notify_desktop",
+    "webhook_url",
+    "webhook_format",
+    "user_agent",
+    "state_file",
+    "log_level",
+    "log_file",
+    "email",
+)
+KNOWN_EMAIL_SETTINGS = (
+    "smtp_server",
+    "smtp_port",
+    "username",
+    "password",
+    "from",
+    "to",
+    "subject_prefix",
+    "body",
+    "use_tls",
+    "use_ssl",
+    "ca_file",
+)
+KNOWN_PRODUCT_SETTINGS = ("name", "url")
 # Settings that used to exist but never did anything; warned about, otherwise ignored.
 _REMOVED_KEYS = ("check_delay_seconds",)
 
@@ -96,7 +140,11 @@ def load_dotenv(path=".env"):
         return {}
 
     env = {}
-    with env_path.open("r", encoding="utf-8") as f:
+    # utf-8-sig drops the byte-order mark some Windows editors (older Notepad,
+    # PowerShell 5's Set-Content/Out-File -Encoding utf8) put at the start of the file.
+    # Read as plain utf-8, the mark sticks to the first key ("﻿WEBHOOK_URL"), and
+    # that setting is silently ignored.
+    with env_path.open("r", encoding="utf-8-sig") as f:
         for line in f:
             parsed = parse_dotenv_line(line)
             if parsed is not None:
@@ -203,6 +251,7 @@ def load_config(path="config.yml", env_path=".env"):
     for key in _REMOVED_KEYS:
         if key in cfg:
             logger.warning("%s in %s no longer has any effect; it can be removed", key, path)
+    warn_unknown_settings(cfg, path)
     if cfg.get("webhook_url"):
         logger.warning(
             "webhook_url is set in %s, which is tracked by git; move it to WEBHOOK_URL in "
@@ -232,6 +281,56 @@ def load_config(path="config.yml", env_path=".env"):
     return cfg
 
 
+def _did_you_mean(key, known):
+    match = difflib.get_close_matches(str(key), known, n=1, cutoff=0.6)
+    return f"; did you mean {match[0]!r}?" if match else ""
+
+
+def warn_unknown_settings(cfg, path="config.yml"):
+    """Warn about setting names config.yml doesn't use (most likely typos).
+
+    Without this, ``notify_dekstop: false`` or ``interval_second: 120`` would silently
+    do nothing and the default would apply. Checked: top-level settings, the ``email``
+    section and each product entry. Legacy product keys (``*_url``, used only when
+    there is no ``products`` list) are allowed.
+    """
+    has_product_list = bool(cfg.get("products"))
+    for key in cfg:
+        if key in KNOWN_SETTINGS or key in _REMOVED_KEYS:
+            continue
+        if not has_product_list and str(key).endswith("_url"):
+            continue  # an old-style product entry (see build_product_list)
+        hint = _did_you_mean(key, KNOWN_SETTINGS)
+        if not hint and str(key).endswith("_url"):
+            hint = "; old-style *_url products are ignored when a products list is present"
+        logger.warning("Unknown setting %r in %s is ignored%s", key, path, hint)
+
+    email_cfg = cfg.get("email")
+    if isinstance(email_cfg, dict):
+        for key in email_cfg:
+            if key not in KNOWN_EMAIL_SETTINGS:
+                logger.warning(
+                    "Unknown email setting %r in %s is ignored%s",
+                    key,
+                    path,
+                    _did_you_mean(key, KNOWN_EMAIL_SETTINGS),
+                )
+
+    products = cfg.get("products")
+    if isinstance(products, list):
+        for index, product in enumerate(products, start=1):
+            if not isinstance(product, dict):
+                continue  # reported by build_product_list
+            for key in product:
+                if key not in KNOWN_PRODUCT_SETTINGS:
+                    logger.warning(
+                        "Unknown setting %r in product entry #%d is ignored%s",
+                        key,
+                        index,
+                        _did_you_mean(key, KNOWN_PRODUCT_SETTINGS),
+                    )
+
+
 # Top-level keys ending in "_url" that are settings, not legacy product URLs.
 _NON_PRODUCT_URL_KEYS = {"webhook_url"}
 
@@ -244,7 +343,7 @@ def build_product_list(cfg):
         product_list = []
         for index, product in enumerate(products, start=1):
             if not isinstance(product, dict):
-                raise ConfigError(  # noqa: TRY004 - config validation exposes ValueError consistently
+                raise ConfigError(
                     f"Product entry #{index} must be a mapping with 'name' and 'url': {product!r}"
                 )
             # Keep entries without a URL so validate_config can report them
@@ -298,7 +397,14 @@ def validate_config(cfg, products):
                 "address from the browser, starting with https://"
             )
         host = (urlparse(url).hostname or "").lower()
-        if not any(host == domain or host.endswith("." + domain) for domain in SUPPORTED_STORE_DOMAINS):
+        unreliable = next(
+            (reason for domain, reason in UNRELIABLE_STORE_DOMAINS.items()
+             if host == domain or host.endswith("." + domain)),
+            None,
+        )
+        if unreliable:
+            logger.warning("Product %r: %s", product.get("name"), unreliable)
+        elif not any(host == domain or host.endswith("." + domain) for domain in SUPPORTED_STORE_DOMAINS):
             logger.warning(
                 "Product %r is on %s, which isn't a supported store (%s); its add-to-cart "
                 "button probably won't be recognised, so it may never be reported in stock",
@@ -393,7 +499,7 @@ def validate_config(cfg, products):
         return
 
     if not isinstance(email_cfg, dict):
-        raise ConfigError(  # noqa: TRY004 - config validation exposes ValueError consistently
+        raise ConfigError(
             "The 'email' config section must be a mapping"
         )
 

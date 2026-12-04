@@ -70,7 +70,9 @@ The config is validated at startup; a missing or unreadable `config.yml`, a miss
 `url`, a malformed product entry, an invalid number, a quoted `true`/`false`, or an
 incomplete or invalid email setting (such as a non-numeric `SMTP_PORT` or a misspelled
 `EMAIL_USE_TLS`) stops the program with a one-line error explaining what to fix, instead of
-failing later when an alert is sent.
+failing later when an alert is sent. A setting name `config.yml` doesn't recognise (most
+likely a typo, such as `notify_dekstop`) is ignored with a startup warning that suggests
+the closest valid name.
 
 ### Running
 
@@ -169,6 +171,8 @@ EMAIL_USE_SSL=false
   contains the checker's result and the product URL.
 - The same keys can be set as environment variables instead. If a key is in both, the
   environment variable wins, so you can override a `.env` value from the shell.
+- `.env` is read as UTF-8; the invisible byte-order mark some Windows editors add at the
+  start of the file is handled.
 - `.env` lines are `KEY=value`, optionally prefixed with `export`. Values may be wrapped in
   single or double quotes. A `#` starts a comment only at the start of a line or after a
   space on an unquoted value, so `PASSWORD=pa#ss` keeps the `#`; quote a value whose
@@ -253,7 +257,8 @@ and `pytest-cov` (`setup.cfg` turns on a coverage report for every run).
 ## Known limitations
 
 - **Walmart** URLs are not currently detected reliably because of how Walmart loads its
-  pages; their entries in `config.yml` are commented out until that is fixed.
+  pages; their entries in `config.yml` are commented out until that is fixed. A Walmart
+  product that is enabled gets a warning at startup.
 - Detection relies on heuristics: known add-to-cart button selectors and out-of-stock phrases
   in `checker.py`. Retailers change their pages, so these may need updating; the checker logs
   the button attributes it finds when no known selector matches.

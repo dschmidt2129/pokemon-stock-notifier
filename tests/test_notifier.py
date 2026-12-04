@@ -733,11 +733,8 @@ def test_validate_config_warns_about_unsupported_store(caplog):
     validate_config({}, [{"name": "Shop", "url": "https://www.bestbuy.com/site/x"}])
     assert "isn't a supported store" in caplog.text
     caplog.clear()
-    validate_config({}, [
-        {"name": "T", "url": "https://www.target.com/p/x"},
-        {"name": "W", "url": "https://www.walmart.com/ip/x"},
-    ])
-    assert "supported store" not in caplog.text
+    validate_config({}, [{"name": "T", "url": "https://www.target.com/p/x"}])
+    assert caplog.text == ""
 
 
 @pytest.mark.parametrize(
@@ -924,6 +921,78 @@ def test_apply_logging_config_empty_log_file_adds_no_handler():
 def test_validate_config_rejects_bad_new_settings(cfg, message):
     with pytest.raises(ConfigError, match=message):
         validate_config(cfg, [{"name": "E", "url": "https://www.target.com/p/x"}])
+
+
+def test_dotenv_with_byte_order_mark_keeps_first_setting(tmp_path):
+    # Older Notepad / PowerShell 5 write UTF-8 files starting with a byte-order mark.
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "WEBHOOK_URL=https://discord.com/api/webhooks/1/abc\nWEBHOOK_FORMAT=slack\n",
+        encoding="utf-8-sig",
+    )
+    config_file = tmp_path / "config.yml"
+    config_file.write_text("products:\n  - name: E\n    url: https://www.target.com/p/x\n", encoding="utf-8")
+    cfg = load_config(str(config_file), str(env_file))
+    assert cfg["webhook_url"] == "https://discord.com/api/webhooks/1/abc"
+    assert cfg["webhook_format"] == "slack"
+
+
+def _load_yaml_config(tmp_path, text):
+    config_file = tmp_path / "config.yml"
+    config_file.write_text(text, encoding="utf-8")
+    return load_config(str(config_file), str(tmp_path / ".env"))
+
+
+def test_unknown_settings_are_warned_about_with_suggestions(tmp_path, caplog):
+    with caplog.at_level("WARNING"):
+        _load_yaml_config(
+            tmp_path,
+            "products:\n  - name: E\n    url: https://www.target.com/p/x\n    nmae: typo\n"
+            "notify_dekstop: false\ninterval_second: 120\nsomething_else: 1\n"
+            "email:\n  smtp_sever: smtp.example.com\n",
+        )
+    text = caplog.text
+    assert "'notify_dekstop'" in text and "did you mean 'notify_desktop'" in text
+    assert "'interval_second'" in text and "did you mean 'interval_seconds'" in text
+    assert "'something_else'" in text
+    assert "'smtp_sever'" in text and "did you mean 'smtp_server'" in text
+    assert "'nmae' in product entry #1" in text and "did you mean 'name'" in text
+
+
+def test_known_settings_and_legacy_product_keys_are_not_warned_about(tmp_path, caplog):
+    import config as config_module
+
+    with caplog.at_level("WARNING"):
+        # Every known setting, without a products list, plus an old-style *_url product.
+        _load_yaml_config(
+            tmp_path,
+            "".join(f"{key}: null\n" for key in config_module.KNOWN_SETTINGS if key != "products")
+            + "walmart_pokemon151_bb_url: https://www.target.com/p/x\n",
+        )
+    assert "Unknown setting" not in caplog.text
+
+
+def test_project_config_yml_has_no_unknown_settings(caplog):
+    with caplog.at_level("WARNING"):
+        load_config()  # the real config.yml in the project folder
+    assert "Unknown setting" not in caplog.text
+
+
+def test_legacy_url_key_next_to_a_products_list_is_flagged(tmp_path, caplog):
+    with caplog.at_level("WARNING"):
+        _load_yaml_config(
+            tmp_path,
+            "products:\n  - name: E\n    url: https://www.target.com/p/x\n"
+            "old_item_url: https://www.target.com/p/y\n",
+        )
+    assert "'old_item_url'" in caplog.text and "ignored when a products list" in caplog.text
+
+
+def test_walmart_product_gets_a_reliability_warning(caplog):
+    with caplog.at_level("WARNING"):
+        validate_config({}, [{"name": "W", "url": "https://www.walmart.com/ip/x/123"}])
+    assert "Walmart detection isn't working reliably" in caplog.text
+    assert "isn't a supported store" not in caplog.text
 
 
 def test_parse_args():
