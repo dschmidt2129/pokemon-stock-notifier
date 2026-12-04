@@ -1,0 +1,9 @@
+# graphify exclusions (gitignore syntax). Applied on top of .gitignore,
+# which already keeps .venv/, caches and .env out of the graph.
+
+# graphify's own output
+graphify-out/
+
+# Claude Code agent config and notes, not project code
+.claude/
+CLAUDE.md
