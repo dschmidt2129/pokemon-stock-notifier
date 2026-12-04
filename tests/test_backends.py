@@ -5,6 +5,7 @@ import requests
 
 from backends import (
     SecretRedactingFilter,
+    allow_webhook_retry_waits,
     build_webhook_payload,
     install_log_redaction,
     notify_desktop,
@@ -12,6 +13,7 @@ from backends import (
     notify_webhook,
     parse_recipients,
     redact_secrets,
+    stop_webhook_retry_waits,
     uninstall_log_redaction,
 )
 
@@ -66,7 +68,7 @@ def _response(status, retry_after_body=None, retry_after_header=None):
 def test_notify_webhook_waits_and_retries_on_rate_limit():
     responses = [_response(429, retry_after_body=0.5), _response(204)]
     with patch("backends.requests.post", side_effect=responses) as post, \
-         patch("backends.time.sleep") as sleep:
+         patch("backends._wait_before_retry", return_value=False) as sleep:
         assert notify_webhook("https://hook", {"content": "x"}) is True
     assert post.call_count == 2
     sleep.assert_called_once_with(0.5)
@@ -75,14 +77,14 @@ def test_notify_webhook_waits_and_retries_on_rate_limit():
 def test_notify_webhook_uses_retry_after_header_when_no_json():
     responses = [_response(429, retry_after_header="1.5"), _response(204)]
     with patch("backends.requests.post", side_effect=responses), \
-         patch("backends.time.sleep") as sleep:
+         patch("backends._wait_before_retry", return_value=False) as sleep:
         assert notify_webhook("https://hook", {"content": "x"}) is True
     sleep.assert_called_once_with(1.5)
 
 
 def test_notify_webhook_gives_up_after_max_rate_limit_retries():
     with patch("backends.requests.post", return_value=_response(429, retry_after_body=0.1)) as post, \
-         patch("backends.time.sleep") as sleep:
+         patch("backends._wait_before_retry", return_value=False) as sleep:
         assert notify_webhook("https://hook", {"content": "x"}) is False
     assert post.call_count == 4  # first try + 3 retries
     assert sleep.call_count == 3
@@ -90,10 +92,30 @@ def test_notify_webhook_gives_up_after_max_rate_limit_retries():
 
 def test_notify_webhook_does_not_wait_for_long_rate_limits():
     with patch("backends.requests.post", return_value=_response(429, retry_after_body=60)) as post, \
-         patch("backends.time.sleep") as sleep:
+         patch("backends._wait_before_retry", return_value=False) as sleep:
         assert notify_webhook("https://hook", {"content": "x"}) is False
     assert post.call_count == 1
     sleep.assert_not_called()
+
+
+def test_rate_limit_wait_is_cut_short_at_shutdown():
+    stop_webhook_retry_waits()
+    try:
+        with patch("backends.requests.post", return_value=_response(429, retry_after_body=10)) as post:
+            # Returns at once (no 10s wait) and gives up instead of retrying.
+            assert notify_webhook("https://hook", {"content": "x"}) is False
+        assert post.call_count == 1
+    finally:
+        allow_webhook_retry_waits()
+
+
+def test_rate_limit_wait_runs_normally_after_retries_are_allowed_again():
+    stop_webhook_retry_waits()
+    allow_webhook_retry_waits()
+    responses = [_response(429, retry_after_body=0.01), _response(204)]
+    with patch("backends.requests.post", side_effect=responses) as post:
+        assert notify_webhook("https://hook", {"content": "x"}) is True
+    assert post.call_count == 2
 
 
 def test_failed_webhook_log_never_contains_the_url(caplog):
@@ -252,6 +274,30 @@ def test_notify_email_uses_tls_and_sends_message():
     _assert_verifying_context(mock_smtp.starttls.call_args.kwargs["context"])
     mock_smtp.login.assert_called_once_with("user", "pass")
     mock_smtp.send_message.assert_called_once()
+
+
+def test_notify_email_treats_empty_settings_as_defaults():
+    # `smtp_port:`, `use_tls:` and `subject_prefix:` with no value in config.yml read as
+    # None; that must mean the defaults (port 587, STARTTLS on, no prefix).
+    cfg = {
+        "smtp_server": "smtp.example.com", "smtp_port": None, "from": "a@example.com",
+        "to": "b@example.com", "use_tls": None, "use_ssl": None, "subject_prefix": None,
+    }
+    mock_smtp = MagicMock()
+    mock_context = MagicMock(__enter__=MagicMock(return_value=mock_smtp), __exit__=MagicMock(return_value=None))
+    with patch("backends.smtplib.SMTP", return_value=mock_context) as smtp_cls:
+        assert notify_email(cfg, "Stock Alert", "Item is in stock") is True
+    smtp_cls.assert_called_once_with("smtp.example.com", 587, timeout=10)
+    mock_smtp.starttls.assert_called_once()
+    sent = mock_smtp.send_message.call_args.args[0]
+    assert sent["Subject"] == "Stock Alert"
+
+
+def test_empty_use_tls_counts_as_encrypted():
+    from backends import email_is_encrypted
+
+    assert email_is_encrypted({"use_tls": None, "smtp_port": None}) is True
+    assert email_is_encrypted({"use_tls": False, "smtp_port": ""}) is False
 
 
 def _assert_verifying_context(context):

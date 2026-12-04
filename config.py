@@ -144,12 +144,22 @@ def load_dotenv(path=".env"):
     # PowerShell 5's Set-Content/Out-File -Encoding utf8) put at the start of the file.
     # Read as plain utf-8, the mark sticks to the first key ("﻿WEBHOOK_URL"), and
     # that setting is silently ignored.
-    with env_path.open("r", encoding="utf-8-sig") as f:
-        for line in f:
-            parsed = parse_dotenv_line(line)
-            if parsed is not None:
-                key, value = parsed
-                env[key] = value
+    try:
+        with env_path.open("r", encoding="utf-8-sig") as f:
+            lines = f.readlines()
+    except UnicodeDecodeError:
+        # The message names the file only: the decoder's text could quote a secret.
+        raise ConfigError(
+            f"{env_path} is not saved as UTF-8 text. Open it in a text editor and save "
+            "it with UTF-8 encoding"
+        ) from None
+    except OSError as exc:
+        raise ConfigError(f"Could not read {env_path}: {exc.strerror or exc}") from None
+    for line in lines:
+        parsed = parse_dotenv_line(line)
+        if parsed is not None:
+            key, value = parsed
+            env[key] = value
     return env
 
 
@@ -238,6 +248,11 @@ def load_config(path="config.yml", env_path=".env"):
             f"{path} not found. Create it (see the README's Setup section) and list "
             "the products to watch"
         ) from None
+    except UnicodeDecodeError:
+        raise ConfigError(
+            f"{path} is not saved as UTF-8 text. Open it in a text editor and save it "
+            "with UTF-8 encoding"
+        ) from None
     except OSError as exc:
         raise ConfigError(f"Could not read {path}: {exc}") from None
     except yaml.YAMLError as exc:
@@ -256,6 +271,12 @@ def load_config(path="config.yml", env_path=".env"):
         logger.warning(
             "webhook_url is set in %s, which is tracked by git; move it to WEBHOOK_URL in "
             "the .env file to keep it private",
+            path,
+        )
+    if isinstance(cfg.get("email"), dict) and cfg["email"].get("password"):
+        logger.warning(
+            "The email password is set in %s, which is tracked by git; move it to "
+            "EMAIL_PASSWORD in the .env file to keep it private",
             path,
         )
     # Accept "Discord", " slack " etc. in config.yml, as .env's WEBHOOK_FORMAT already does.
@@ -348,18 +369,17 @@ def build_product_list(cfg):
                 )
             # Keep entries without a URL so validate_config can report them
             # instead of silently dropping a misconfigured product.
-            product_list.append(
-                {
-                    "name": product.get("name") or product.get("url") or f"product #{index}",
-                    "url": product.get("url"),
-                }
-            )
+            # Always text: YAML reads `name: 151` (a Pokémon set) as a number, which
+            # would break joining the names for the combined desktop popup.
+            name = product.get("name") or product.get("url") or f"product #{index}"
+            product_list.append({"name": str(name), "url": product.get("url")})
         return product_list
 
     fallback = []
     for key, value in cfg.items():
         if (
-            key.endswith("_url")
+            isinstance(key, str)
+            and key.endswith("_url")
             and key not in _NON_PRODUCT_URL_KEYS
             and isinstance(value, str)
             and value.strip()
@@ -513,6 +533,18 @@ def validate_config(cfg, products):
         raise ConfigError(
             "Email config is incomplete. Add the following fields: " + ", ".join(missing)
         )
+
+    # config.yml can give these as numbers (`password: 1234`), which smtplib rejects only
+    # when the first alert is emailed. The value is never shown: it may be the password.
+    for key in ("smtp_server", "username", "password", "from", "subject_prefix", "body", "ca_file"):
+        value = email_cfg.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ConfigError(
+                f"Email setting {key!r} must be text; put quotes around it in config.yml"
+            )
+    to_value = email_cfg.get("to")
+    if not isinstance(to_value, (str, list)):
+        raise ConfigError("Email setting 'to' must be an address, or a list of addresses")
 
     # Checked now rather than when the first alert is emailed, which may be exactly when
     # the webhook has failed and email is the only way left to reach you.

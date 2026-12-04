@@ -85,6 +85,9 @@ the closest valid name.
   installed for the current Playwright version), the notifier exits straight away and
   says to run `python -m playwright install chromium`, instead of reporting every product
   as `unknown`.
+- The shared Chromium browser is replaced with a fresh one every 4 hours, so a notifier
+  left running for days doesn't slowly grow in memory. Checks in progress finish on the
+  old browser first.
 - A product the retailer blocks (`blocked` on every attempt) is paused for 5 minutes, then
   10, 20, 40, up to 60 minutes while the blocks continue, since reloading the page from a
   client already flagged as a bot tends to extend the block. It is checked every round
@@ -100,7 +103,7 @@ the closest valid name.
 | `interval_seconds` | `30` | Seconds to wait between rounds. A round checks every product, so the real time between checks of one product is this plus the round's duration. Very low values make blocking by the retailer more likely. |
 | `interval_jitter_percent` | `15` | Vary each wait randomly by up to this percentage (0–50), so checks don't arrive at perfectly regular times, an easy automation signal. `0` turns it off. |
 | `stock_notification_cooldown_minutes` | `5` | While a product stays in stock, re-send the alert after this many minutes. `0` means alert only once, when the product changes to in stock. |
-| `checker_attempt_timeout_seconds` | `45` | Hard limit for one browser check of one product. |
+| `checker_attempt_timeout_seconds` | `75` | Hard limit for one browser check of one product. The check's own waits (page load, button, Target's loading overlay, click test) add up to about 67 seconds at most; with a lower value they are shortened to fit, so a slow page may come back `unknown` more often. |
 | `checker_max_attempts` | `3` | Browser attempts per product per round before giving up (a crash, timeout or bot-check triggers another attempt). |
 | `checker_retry_delay_seconds` | `3` | Pause between those attempts after an error. |
 | `checker_blocked_retry_delay_seconds` | `15` | Pause before another attempt after a bot-check page; retrying a challenge within seconds is usually blocked again. |
@@ -111,7 +114,7 @@ the closest valid name.
 | `user_agent` | `""` | User-Agent for the browser. Empty uses a desktop Chrome User-Agent with the installed Chromium's version, so it matches what the browser reports elsewhere. A custom value should claim the same Chrome version, or it is an easy bot signal. |
 | `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. Only one running notifier can use a state file at a time (see [Running](#running)). |
 | `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. At `INFO` each check is one line; `DEBUG` adds the checker's step-by-step detail (buttons found, click test, timings) for diagnosing detection problems. It applies to the notifier's own messages; other libraries stay at `INFO` so their internals don't bury that detail. |
-| `log_file` | `notifier.log` | Also write the log to this file, rotated at about 1 MB with 3 old copies kept (`notifier.log.1` …). `""` logs to the console only. Git-ignored; webhook URLs are masked in it too. On Windows the file can't be rotated while another program has it open (e.g. `Get-Content notifier.log -Wait`); rotation is then postponed, with a note in the file, and retried every minute. |
+| `log_file` | `notifier.log` | Also write the log to this file, rotated at about 1 MB with 3 old copies kept (`notifier.log.1` …). `""` logs to the console only. A file that can't be written (e.g. its folder doesn't exist) is reported at startup. Git-ignored; webhook URLs are masked in it too. On Windows the file can't be rotated while another program has it open (e.g. `Get-Content notifier.log -Wait`); rotation is then postponed, with a note in the file, and retried every minute. |
 
 `config.yml`, `.env` and a relative `state_file` are always looked up in the project folder
 (next to `notifier.py`), so the notifier can be started from any folder, a scheduled task
@@ -133,7 +136,8 @@ Each check produces one of four results:
   no add-to-cart button and says "out of stock" / "sold out".
 - `unknown`: the result could not be determined (no button and no clear message, the click
   test failed for an unrelated reason, or every attempt errored).
-- `blocked`: the retailer showed a bot-check / challenge page on every attempt.
+- `blocked`: the retailer showed a bot-check / challenge page, or refused the request (HTTP
+  403 access denied or 429 too many requests), on every attempt.
 
 `unknown` and `blocked` do not change the remembered stock state, so they never cause an
 alert or suppress the next one.
@@ -180,8 +184,11 @@ EMAIL_USE_SSL=false
   contains the checker's result and the product URL.
 - The same keys can be set as environment variables instead. If a key is in both, the
   environment variable wins, so you can override a `.env` value from the shell.
-- `.env` is read as UTF-8; the invisible byte-order mark some Windows editors add at the
-  start of the file is handled.
+- `.env` and `config.yml` are read as UTF-8; the invisible byte-order mark some Windows
+  editors add at the start of the file is handled. A file saved in another encoding is
+  reported at startup with a message saying to re-save it as UTF-8.
+- Keep `EMAIL_PASSWORD` in `.env`: a `password` under `email:` in `config.yml` (which git
+  tracks) works but gets a startup warning.
 - `.env` lines are `KEY=value`, optionally prefixed with `export`. Values may be wrapped in
   single or double quotes. A `#` starts a comment only at the start of a line or after a
   space on an unquoted value, so `PASSWORD=pa#ss` keeps the `#`; quote a value whose
@@ -218,7 +225,7 @@ To use another service, set `webhook_format` in `config.yml` (or `WEBHOOK_FORMAT
 
 If Discord rate-limits the webhook (HTTP 429, e.g. several restocks at once), the notifier
 waits as long as Discord asks and retries, up to 3 times; a requested wait over 15 seconds
-counts as a failure. If the webhook fails (network error, error response, or a rate limit
+counts as a failure. Stopping the notifier (Ctrl+C) cuts such a wait short. If the webhook fails (network error, error response, or a rate limit
 that doesn't clear), the alert is sent by [email](#email-notifications) instead, when email
 is configured.
 Otherwise the failure is logged as an error; the notifier keeps running either way.
@@ -274,7 +281,9 @@ and `pytest-cov` (`setup.cfg` turns on a coverage report for every run).
   product that is enabled gets a warning at startup.
 - Detection relies on heuristics: known add-to-cart button selectors and out-of-stock phrases
   in `checker.py`. Retailers change their pages, so these may need updating; the checker logs
-  the button attributes it finds when no known selector matches.
+  the button attributes it finds when no known selector matches (as a warning the first
+  time for each product, then at DEBUG level until the button is found again, so a product
+  page that never shows the button doesn't warn every round).
 - To decide whether the add-to-cart button is usable, the checker runs a **trial click**:
   every check a real click makes (visible, enabled, not covered by an overlay) without
   actually clicking, so nothing is ever added to a cart.

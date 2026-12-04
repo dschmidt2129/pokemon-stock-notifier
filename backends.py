@@ -3,7 +3,6 @@ import re
 import smtplib
 import ssl
 import threading
-import time
 from email.message import EmailMessage
 from urllib.parse import urlparse
 
@@ -87,6 +86,26 @@ _WEBHOOK_MAX_RATE_LIMIT_RETRIES = 3
 _WEBHOOK_MAX_RETRY_WAIT_SECONDS = 15.0
 _WEBHOOK_DEFAULT_RETRY_WAIT_SECONDS = 2.0
 
+# Set while the notifier shuts down: a webhook send waiting out a rate limit gives up
+# at once instead of holding up exit (Python waits for worker threads before exiting).
+_stop_retry_waits = threading.Event()
+
+
+def stop_webhook_retry_waits():
+    """Make any webhook send that is waiting to retry give up now (call at shutdown)."""
+    _stop_retry_waits.set()
+
+
+def allow_webhook_retry_waits():
+    """Undo stop_webhook_retry_waits (call when a run starts)."""
+    _stop_retry_waits.clear()
+
+
+def _wait_before_retry(seconds):
+    """Wait ``seconds`` before a rate-limit retry. True if the wait was cut short by
+    stop_webhook_retry_waits (the send should give up)."""
+    return _stop_retry_waits.wait(seconds)
+
 
 def _retry_after_seconds(resp):
     """Seconds to wait before retrying a 429, from Discord's JSON body or the Retry-After header."""
@@ -131,7 +150,9 @@ def notify_webhook(url, payload):
                 attempt + 1,
                 _WEBHOOK_MAX_RATE_LIMIT_RETRIES,
             )
-            time.sleep(wait)
+            if _wait_before_retry(wait):
+                logger.warning("Webhook retry abandoned because the notifier is stopping")
+                return False
     except Exception as exc:  # noqa: BLE001 - any failure falls back to email
         # Deliberately no traceback: requests puts the full URL (including the
         # webhook's secret token) into its error messages, so log only a redacted one.
@@ -256,27 +277,42 @@ def parse_recipients(to_addrs):
     return [str(addr).strip() for addr in to_addrs if str(addr).strip()]
 
 
+def _email_setting(email_cfg, key, default):
+    """An email setting, with ``default`` also for an empty one (``smtp_port:`` with no
+    value in config.yml reads as None, and must mean "not set", not "off" or "None")."""
+    value = email_cfg.get(key)
+    return default if value is None or value == "" else value
+
+
+def _smtp_port(email_cfg):
+    return int(_email_setting(email_cfg, "smtp_port", 587))
+
+
 def email_is_encrypted(email_cfg):
     """True if the SMTP connection will be encrypted (SSL, port 465, or STARTTLS)."""
     try:
-        port = int(email_cfg.get("smtp_port", 587))
+        port = _smtp_port(email_cfg)
     except (TypeError, ValueError):
         port = 587
-    return bool(email_cfg.get("use_ssl", False)) or port == 465 or bool(email_cfg.get("use_tls", True))
+    return (
+        bool(_email_setting(email_cfg, "use_ssl", False))
+        or port == 465
+        or bool(_email_setting(email_cfg, "use_tls", True))
+    )
 
 
 def notify_email(email_cfg, title, message, body=""):
     """Send the alert email. Return True if it was sent, False otherwise."""
     try:
         smtp_server = email_cfg.get("smtp_server")
-        smtp_port = int(email_cfg.get("smtp_port", 587))
+        smtp_port = _smtp_port(email_cfg)
         username = email_cfg.get("username")
         password = email_cfg.get("password")
         from_addr = email_cfg.get("from")
         to_addrs = parse_recipients(email_cfg.get("to"))
-        subject_prefix = email_cfg.get("subject_prefix", "")
-        use_tls = email_cfg.get("use_tls", True)
-        use_ssl = email_cfg.get("use_ssl", False)
+        subject_prefix = _email_setting(email_cfg, "subject_prefix", "")
+        use_tls = _email_setting(email_cfg, "use_tls", True)
+        use_ssl = _email_setting(email_cfg, "use_ssl", False)
 
         if not smtp_server or not from_addr or not to_addrs:
             logger.warning("Email notification skipped because email config is incomplete")

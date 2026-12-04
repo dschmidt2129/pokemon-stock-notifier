@@ -40,7 +40,8 @@ class TestCheckerInit:
     def test_defaults(self):
         checker = Checker()
         assert checker.user_agent is None  # chosen per check from the browser version
-        assert checker.attempt_timeout_seconds == 45
+        # Room for the check's own waits (about 67s at most) to run out first.
+        assert checker.attempt_timeout_seconds == 75
 
     def test_default_user_agent_matches_browser_major_version(self):
         ua = default_user_agent("143.0.7499.4")
@@ -225,17 +226,24 @@ def _fake_page(handles=(), page_texts=("Product page",), title="Product"):
     return page
 
 
-async def _run_page_check(page):
-    """Run the real browser-check flow against ``page``; return (result, context)."""
-    context = MagicMock(
+def _fake_context(page):
+    return MagicMock(
         add_init_script=AsyncMock(),
         route=AsyncMock(),
+        unroute_all=AsyncMock(),
         new_page=AsyncMock(return_value=page),
         close=AsyncMock(),
     )
+
+
+async def _run_page_check(page, checker=None, deadline=None, url=URL):
+    """Run the real browser-check flow against ``page``; return (result, context)."""
+    context = _fake_context(page)
     browser = MagicMock(new_context=AsyncMock(return_value=context))
     with patch("checker.stealth", MagicMock(apply_stealth_async=AsyncMock())):
-        result = await Checker()._run_cart_button_check(URL, browser)
+        result = await (checker or Checker())._run_cart_button_check(
+            url, browser, deadline=deadline
+        )
     return result, context
 
 
@@ -334,11 +342,24 @@ class TestPageCheckFlow:
         result, _ = await _run_page_check(page)
         assert result == (None, None)
 
+    async def test_overlay_wait_cut_short_by_the_deadline_is_not_a_block(self):
+        # Out of time is a slow page, not a block: the attempt fails (and is retried)
+        # instead of being reported as blocked, which would pause the product.
+        from checker import AttemptOutOfTimeError
+
+        page = self._page_with_loading_overlay([_clickable_handle()])
+        page.wait_for_function = AsyncMock(side_effect=PlaywrightError("Timeout 2000ms exceeded"))
+        deadline = asyncio.get_running_loop().time() + 2
+        context = _fake_context(page)
+        browser = MagicMock(new_context=AsyncMock(return_value=context))
+        with patch("checker.stealth", MagicMock(apply_stealth_async=AsyncMock())):
+            with pytest.raises(AttemptOutOfTimeError):
+                await Checker()._run_cart_button_check(URL, browser, deadline=deadline)
+        assert page.wait_for_function.await_args.kwargs["timeout"] < 8000
+        context.close.assert_awaited_once()
+
     async def test_user_agent_follows_browser_version(self):
-        context = MagicMock(
-            add_init_script=AsyncMock(), route=AsyncMock(),
-            new_page=AsyncMock(return_value=_fake_page([_clickable_handle()])), close=AsyncMock(),
-        )
+        context = _fake_context(_fake_page([_clickable_handle()]))
         browser = MagicMock(new_context=AsyncMock(return_value=context), version="143.0.7499.4")
         with patch("checker.stealth", MagicMock(apply_stealth_async=AsyncMock())):
             await Checker()._run_cart_button_check(URL, browser)
@@ -372,6 +393,163 @@ class TestPageCheckFlow:
         page.goto = AsyncMock(side_effect=PlaywrightError("net::ERR_NAME_NOT_RESOLVED"))
         with pytest.raises(PlaywrightError):
             await _run_page_check(page)
+
+
+class TestCheckRobustness:
+    async def test_request_filter_removed_before_context_closes(self):
+        _, context = await _run_page_check(_fake_page([_clickable_handle()]))
+        context.unroute_all.assert_awaited_once_with(behavior="ignoreErrors")
+        context.close.assert_awaited_once()
+
+    async def test_context_still_closed_when_removing_the_filter_fails(self):
+        page = _fake_page([_clickable_handle()])
+        context = _fake_context(page)
+        context.unroute_all = AsyncMock(side_effect=PlaywrightError("Target closed"))
+        browser = MagicMock(new_context=AsyncMock(return_value=context))
+        with patch("checker.stealth", MagicMock(apply_stealth_async=AsyncMock())):
+            await Checker()._run_cart_button_check(URL, browser)
+        context.close.assert_awaited_once()
+
+    @pytest.mark.parametrize("blocked", [True, False])
+    async def test_route_handler_ignores_errors_after_context_closed(self, blocked):
+        from checker import _route_handler
+
+        url = "https://www.google-analytics.com/x" if blocked else "https://www.target.com/p"
+        route = MagicMock(
+            request=MagicMock(url=url, resource_type="script"),
+            abort=AsyncMock(side_effect=PlaywrightError("Target page, context or browser has been closed")),
+            continue_=AsyncMock(side_effect=PlaywrightError("Target page, context or browser has been closed")),
+        )
+        await _route_handler(route)  # must not raise
+
+    @pytest.mark.parametrize("status", [403, 429])
+    async def test_access_denied_response_is_blocked(self, status):
+        page = _fake_page([_clickable_handle()])
+        page.goto = AsyncMock(return_value=MagicMock(status=status))
+        result, context = await _run_page_check(page)
+        assert result == (None, None)
+        context.close.assert_awaited_once()
+
+    async def test_normal_response_is_checked(self):
+        page = _fake_page([_clickable_handle()])
+        page.goto = AsyncMock(return_value=MagicMock(status=200))
+        (_, click_ok), _ = await _run_page_check(page)
+        assert click_ok is True
+
+    async def test_waits_are_shortened_to_fit_the_deadline(self):
+        handle = _clickable_handle()
+        page = _fake_page([handle])
+        deadline = asyncio.get_running_loop().time() + 4  # 4s left
+        await _run_page_check(page, deadline=deadline)
+        assert 0 < page.goto.await_args.kwargs["timeout"] <= 4000  # not the usual 30000
+        assert 0 < page.wait_for_selector.await_args.kwargs["timeout"] <= 4000  # not 10000
+        assert handle.click.await_args.kwargs["timeout"] == 3000  # its cap fits: unchanged
+
+    async def test_waits_never_become_unlimited_after_the_deadline(self):
+        # Playwright treats timeout=0 as "no limit", so a passed deadline must give 1 ms.
+        handle = _clickable_handle()
+        page = _fake_page([handle])
+        deadline = asyncio.get_running_loop().time() - 10
+        await _run_page_check(page, deadline=deadline)
+        assert page.goto.await_args.kwargs["timeout"] == 1
+        assert handle.click.await_args.kwargs["timeout"] == 1
+
+    async def test_without_deadline_waits_keep_their_usual_length(self):
+        handle = _clickable_handle()
+        page = _fake_page([handle])
+        await _run_page_check(page)
+        assert page.goto.await_args.kwargs["timeout"] == 30000
+        assert handle.click.await_args.kwargs["timeout"] == 3000
+
+    async def test_attempt_gets_a_deadline_before_its_hard_timeout(self):
+        checker = Checker()
+        checker.get_target_cart_button = AsyncMock(return_value=(_button(), True))
+        before = asyncio.get_running_loop().time()
+        await checker._get_target_cart_button_with_timeout(URL, 75)
+        deadline = checker.get_target_cart_button.await_args.kwargs["deadline"]
+        assert before + 69 <= deadline <= before + 71  # 75s minus the 5s cleanup reserve
+
+    async def test_missing_button_warning_is_logged_once_per_url(self, caplog):
+        checker = Checker()
+
+        def page():
+            p = _fake_page([], page_texts=["Product details"])
+            p.wait_for_selector = AsyncMock(side_effect=PlaywrightError("Timeout"))
+            return p
+
+        with caplog.at_level("DEBUG", logger="checker"):
+            await _run_page_check(page(), checker=checker)
+            await _run_page_check(page(), checker=checker)
+        messages = [r for r in caplog.records if "No known add-to-cart selector" in r.getMessage()]
+        assert [r.levelname for r in messages] == ["WARNING", "DEBUG"]
+
+    async def test_missing_button_warns_again_after_the_button_came_back(self, caplog):
+        checker = Checker()
+
+        def missing():
+            p = _fake_page([], page_texts=["Product details"])
+            p.wait_for_selector = AsyncMock(side_effect=PlaywrightError("Timeout"))
+            return p
+
+        with caplog.at_level("WARNING", logger="checker"):
+            await _run_page_check(missing(), checker=checker)
+            await _run_page_check(_fake_page([_clickable_handle()]), checker=checker)
+            await _run_page_check(missing(), checker=checker)
+        warnings = [r for r in caplog.records if "No known add-to-cart selector" in r.getMessage()]
+        assert len(warnings) == 2
+
+    async def test_all_blocked_result_does_not_blame_only_the_overlay(self):
+        checker = Checker()
+        checker._get_target_cart_button_with_timeout = AsyncMock(return_value=(None, None))
+        with patch("checker.asyncio.sleep", new_callable=AsyncMock):
+            result = await checker.check(URL, max_attempts=2)
+        assert result.status is StockStatus.BLOCKED
+        assert "blocked all 2 attempts" in result.details
+
+
+class TestBrowserMaxAge:
+    async def test_old_browser_is_replaced_and_closed(self):
+        checker, launched = _checker_with_fake_launches()
+        checker.browser_max_age_seconds = 100
+        with patch("checker._monotonic", return_value=1000.0):
+            first = await checker._acquire_browser()
+            await checker._release_browser(first)
+        with patch("checker._monotonic", return_value=1100.0):
+            second = await checker._acquire_browser()
+        assert second is not first
+        assert len(launched) == 2
+        first.close.assert_awaited_once()
+
+    async def test_old_browser_in_use_is_closed_after_its_last_check(self):
+        checker, launched = _checker_with_fake_launches()
+        checker.browser_max_age_seconds = 100
+        with patch("checker._monotonic", return_value=1000.0):
+            first = await checker._acquire_browser()  # still in use below
+        with patch("checker._monotonic", return_value=1100.0):
+            second = await checker._acquire_browser()
+        assert second is not first
+        first.close.assert_not_awaited()  # a running check is never cut off
+        await checker._release_browser(first)
+        first.close.assert_awaited_once()
+
+    async def test_young_browser_is_kept(self):
+        checker, launched = _checker_with_fake_launches()
+        checker.browser_max_age_seconds = 100
+        with patch("checker._monotonic", return_value=1000.0):
+            first = await checker._acquire_browser()
+            await checker._release_browser(first)
+        with patch("checker._monotonic", return_value=1099.0):
+            assert await checker._acquire_browser() is first
+        assert len(launched) == 1
+
+    async def test_max_age_zero_disables_restarts(self):
+        checker, launched = _checker_with_fake_launches()
+        checker.browser_max_age_seconds = 0
+        with patch("checker._monotonic", return_value=1000.0):
+            first = await checker._acquire_browser()
+            await checker._release_browser(first)
+        with patch("checker._monotonic", return_value=10**9):
+            assert await checker._acquire_browser() is first
 
 
 class TestErrorPathHelpers:
@@ -576,7 +754,7 @@ class TestBrowserRecovery:
         checker, launched = _checker_with_fake_launches()
         sibling_may_finish = asyncio.Event()
 
-        async def run(url, browser):
+        async def run(url, browser, deadline=None):
             if url == "hang":
                 await asyncio.Event().wait()  # never completes
             await sibling_may_finish.wait()

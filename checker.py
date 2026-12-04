@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import sys
+import time
 from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import urlparse
@@ -19,6 +20,12 @@ class StockStatus(str, Enum):
 
 class BrowserUnavailableError(RuntimeError):
     """Chromium could not be started (most often: not installed for this Playwright)."""
+
+
+class AttemptOutOfTimeError(Exception):
+    """A check ran out of its time budget part-way. Deliberately not a TimeoutError or
+    RuntimeError, so the page check's own ``except`` clauses don't swallow it; check()
+    retries the attempt like any other failure."""
 
 
 @dataclass(frozen=True)
@@ -163,10 +170,27 @@ _SNIPPET_LENGTH = 200
 # Seconds to wait before retrying after a bot-check page (config:
 # checker_blocked_retry_delay_seconds).
 DEFAULT_BLOCKED_RETRY_DELAY = 15
+# Hard limit for one browser check (config: checker_attempt_timeout_seconds). The
+# check's own waits add up to about 67s at most (page load 30s, button 10s, Target's
+# loading overlay 8+5+8s, two 3s click tests), so this leaves them room to finish.
+DEFAULT_ATTEMPT_TIMEOUT = 75
+# Seconds of each attempt's time limit kept back for closing the browser context, so the
+# check's own waits run out first and the attempt ends cleanly instead of being cut off.
+_ATTEMPT_CLEANUP_RESERVE = 5
+# The shared browser is replaced after this long: a Chromium process left running for
+# days slowly grows in memory, and a fresh one also starts with a clean slate.
+DEFAULT_BROWSER_MAX_AGE_SECONDS = 4 * 60 * 60
+# HTTP statuses that mean the retailer refused the request (access denied, rate limited).
+_BLOCKED_HTTP_STATUSES = (403, 429)
 # Click-test outcomes that may only mean the page was still settling, so the click test
 # is repeated once on the button's current state. (An out-of-stock label or a blocking
 # overlay is a real answer and is not retried.)
 _RETESTABLE_CLICK_OUTCOMES = ("hidden", "disabled", "inconclusive")
+
+
+def _monotonic():
+    """time.monotonic, behind a name tests can patch without touching asyncio's clock."""
+    return time.monotonic()
 
 
 def _snippet(text, length=_SNIPPET_LENGTH):
@@ -189,10 +213,16 @@ def _should_block_request(request):
 
 
 async def _route_handler(route):
-    if _should_block_request(route.request):
-        await route.abort()
-    else:
-        await route.continue_()
+    # Requests still in flight when the check ends are routed after the context has
+    # closed; Playwright then raises here, in a task nobody awaits ("Future exception
+    # was never retrieved"). Nothing is left to do for such a request, so ignore it.
+    try:
+        if _should_block_request(route.request):
+            await route.abort()
+        else:
+            await route.continue_()
+    except PlaywrightError:
+        pass
 
 
 class Checker:
@@ -203,16 +233,26 @@ class Checker:
     of launching/closing a whole browser process per product per round.
     """
 
-    def __init__(self, user_agent=None, attempt_timeout_seconds=45):
+    def __init__(
+        self,
+        user_agent=None,
+        attempt_timeout_seconds=DEFAULT_ATTEMPT_TIMEOUT,
+        browser_max_age_seconds=DEFAULT_BROWSER_MAX_AGE_SECONDS,
+    ):
         # How many checks run at once is limited by the caller (see notifier.py's
         # browser_concurrency semaphore), not by the Checker.
         # None means "a desktop Chrome User-Agent for the running browser's version",
         # decided per check (see default_user_agent).
         self.user_agent = user_agent or None
         self.attempt_timeout_seconds = attempt_timeout_seconds
+        self.browser_max_age_seconds = browser_max_age_seconds
         self._playwright = None
         self._browser = None
+        self._browser_started_at = 0.0  # _monotonic() when the shared browser started
         self._browser_lock = asyncio.Lock()
+        # URLs whose "no known add-to-cart selector" warning was already logged; repeats
+        # go to DEBUG so a product page without a cart button doesn't warn every round.
+        self._missing_button_warned = set()
         # Browser lifecycle: each browser counts the checks using it. A browser that hangs
         # or crashes is *retired*: new checks immediately get a fresh browser, and the
         # retired one is closed when its last check finishes. A restart therefore never
@@ -258,13 +298,25 @@ class Checker:
     async def _acquire_browser(self):
         """Return the shared browser (launching one if needed) and count this check as a user."""
         async with self._browser_lock:
+            if self._browser is not None and self._browser_is_too_old():
+                logger.info(
+                    "Restarting the shared browser after %.0f hour(s) of use",
+                    (_monotonic() - self._browser_started_at) / 3600,
+                )
+                # Checks still using it finish on it; it is closed after the last one.
+                await self._retire_current_browser()
             if self._browser is None or not self._browser.is_connected():
                 if self._browser is not None:
                     await self._retire_current_browser()
                 await self._launch_browser()
+                self._browser_started_at = _monotonic()
             browser = self._browser
             self._browser_users[browser] = self._browser_users.get(browser, 0) + 1
             return browser
+
+    def _browser_is_too_old(self):
+        max_age = self.browser_max_age_seconds
+        return bool(max_age) and _monotonic() - self._browser_started_at >= max_age
 
     async def _release_browser(self, browser):
         """Stop counting one check as a user; close the browser if it is retired and now unused."""
@@ -341,7 +393,7 @@ class Checker:
         """
         try:
             browser = await asyncio.wait_for(self._acquire_browser(), timeout=timeout)
-        except Exception as exc:  # noqa: BLE001 - every launch failure gets the same advice
+        except Exception as exc:  # every launch failure gets the same advice
             text = str(exc)
             if "Executable doesn't exist" in text or "playwright install" in text:
                 raise BrowserUnavailableError(
@@ -503,11 +555,14 @@ class Checker:
             return _WALMART_CART_BUTTON_SELECTORS
         return _CART_BUTTON_SELECTORS
 
-    async def get_target_cart_button(self, url):
-        """Run one browser check on the shared browser, retiring it if it hangs or crashes."""
+    async def get_target_cart_button(self, url, deadline=None):
+        """Run one browser check on the shared browser, retiring it if it hangs or crashes.
+
+        ``deadline`` (event-loop time) shortens the check's waits so it finishes by then.
+        """
         browser = await self._acquire_browser()
         try:
-            return await self._run_cart_button_check(url, browser)
+            return await self._run_cart_button_check(url, browser, deadline=deadline)
         except asyncio.CancelledError:
             # Cancelled by the per-attempt or per-round timeout: the browser may be hung.
             await self._retire_browser(browser)
@@ -520,7 +575,22 @@ class Checker:
         finally:
             await self._release_browser(browser)
 
-    async def _run_cart_button_check(self, url, browser):
+    async def _run_cart_button_check(self, url, browser, deadline=None):
+        """One browser check of ``url``. Returns ``(btn_info, click_ok)``, or
+        ``(None, None)`` when the retailer blocked it.
+
+        Each wait is capped at its usual length or at the time left before ``deadline``
+        (event-loop time), whichever is shorter, so the attempt runs out of its own
+        accord rather than being cancelled part-way by the attempt time limit.
+        """
+        loop = asyncio.get_running_loop()
+
+        def wait_ms(cap_ms):
+            if deadline is None:
+                return cap_ms
+            # At least 1 ms: Playwright treats a timeout of 0 as "wait forever".
+            return max(1, min(cap_ms, int((deadline - loop.time()) * 1000)))
+
         cart_selectors = self._selectors_for_url(url)
         cart_selector_combined = ", ".join(cart_selectors)
         btn_info = None
@@ -543,7 +613,18 @@ class Checker:
             logger.debug("Navigating to: %s", url)
             # Explicit 30-second navigation timeout so a stalled connection cannot
             # block the task indefinitely.
-            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=wait_ms(30000))
+            status = getattr(response, "status", None)
+            if isinstance(status, int) and status in _BLOCKED_HTTP_STATUSES:
+                # Access denied / rate limited: the page has no stock information, and
+                # treating it as "no cart button" would hide that the retailer is
+                # refusing the checks.
+                logger.warning(
+                    "The retailer refused the request (HTTP %d); treating result as blocked: %s",
+                    status,
+                    url,
+                )
+                return None, None
 
             bot_check_signal = await self._get_bot_check_signal(page)
             if bot_check_signal:
@@ -558,7 +639,7 @@ class Checker:
             # We wait until any known candidate selector renders.
             # Target also applies dynamic content loading, so we wait for the button to appear and is clickable
             try:
-                await page.wait_for_selector(cart_selector_combined, timeout=10000)
+                await page.wait_for_selector(cart_selector_combined, timeout=wait_ms(10000))
                 logger.debug("Add to cart button selector found on the page.")
             except PlaywrightError:
                 logger.debug("Timed out waiting for the add-to-cart button to appear")
@@ -571,29 +652,42 @@ class Checker:
                 portal_text = await page.evaluate(_PORTAL_TEXT_JS)
                 if any(s in portal_text for s in _OVERLAY_LOADING_SIGNALS):
                     logger.debug("Target bot-check overlay detected; waiting for it to clear")
+                    overlay_wait_ms = wait_ms(8000)
                     try:
                         # Wait until the overlay's loading text is gone: the same test that
                         # detected it. (Not a CSS class name: Target's are generated, e.g.
                         # "styles_overlay__AJMdo", change with every site build, and a
                         # selector that no longer matches counts as "hidden" immediately.)
                         await page.wait_for_function(
-                            _OVERLAY_CLEARED_JS, arg=list(_OVERLAY_LOADING_SIGNALS), timeout=8000
+                            _OVERLAY_CLEARED_JS,
+                            arg=list(_OVERLAY_LOADING_SIGNALS),
+                            timeout=overlay_wait_ms,
                         )
                         logger.debug("Bot-check overlay cleared")
                         # After the challenge clears, Target re-renders the page and makes stock
                         # API calls.  Wait for network idle so the button reaches its final state.
                         try:
-                            await page.wait_for_load_state("networkidle", timeout=5000)
+                            await page.wait_for_load_state("networkidle", timeout=wait_ms(5000))
                             logger.debug("Network idle reached after bot-check — stock state is final")
                         except (PlaywrightError, RuntimeError, asyncio.TimeoutError):
                             logger.debug("Network idle timeout after bot-check; proceeding")
                         # Re-wait for the shipping button in its final post-render state
                         try:
-                            await page.wait_for_selector(cart_selector_combined, timeout=8000)
+                            await page.wait_for_selector(
+                                cart_selector_combined, timeout=wait_ms(8000)
+                            )
                             logger.debug("Shipping button confirmed present after bot-check re-render")
                         except (PlaywrightError, RuntimeError, asyncio.TimeoutError):
                             logger.debug("Shipping button not found after bot-check re-render; using current state")
                     except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as overlay_e:
+                        if overlay_wait_ms < 8000:
+                            # The wait was shortened because the attempt was running out
+                            # of time: that is a slow page, not evidence of a block, so
+                            # fail the attempt (retried, then "unknown") instead of
+                            # reporting "blocked" and pausing the product.
+                            raise AttemptOutOfTimeError(
+                                "Ran out of time waiting for Target's loading overlay to clear"
+                            ) from overlay_e
                         logger.warning("Bot-check overlay did not clear (bot likely blocked request): %s", overlay_e)
                         return None, None
             except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as bot_e:
@@ -632,25 +726,37 @@ class Checker:
                     "page_snippet": _snippet(page_text),
                 }
                 # Dump all button data-test attributes to help diagnose selector changes
+                # (Warned once per URL; a page that never has the button, e.g. while
+                # the item is sold out, would otherwise warn every round.)
+                first_miss = url not in self._missing_button_warned
+                self._missing_button_warned.add(url)
+                level = logging.WARNING if first_miss else logging.DEBUG
                 try:
                     all_dt = await page.evaluate(
                         "() => Array.from(document.querySelectorAll('button[data-test]'))"
                         ".map(b => b.getAttribute('data-test'))"
                     )
-                    logger.warning(
-                        "No known add-to-cart selector matched. "
+                    logger.log(
+                        level,
+                        "No known add-to-cart selector matched for %s%s. "
                         "Button data-test values on page: %s",
+                        url,
+                        " (repeats of this message are logged at DEBUG level)" if first_miss else "",
                         all_dt,
                     )
                 except (PlaywrightError, RuntimeError) as diag_e:
-                    logger.warning("Could not read button data-test values: %s", diag_e)
+                    logger.log(level, "Could not read button data-test values: %s", diag_e)
                 logger.debug("Playwright could not find button element for clicking")
             else:
+                # The button is back: warn again if it goes missing later.
+                self._missing_button_warned.discard(url)
                 # Read the button's details *before* the click test: a successful click
                 # can re-render the page (an "Added" state, a cart dialog), after which
                 # the button may be gone or replaced by a different one.
                 btn_info = await self._read_button_info(element_handle)
-                click_ok, click_outcome = await self._click_test(page, element_handle)
+                click_ok, click_outcome = await self._click_test(
+                    page, element_handle, timeout_ms=wait_ms(3000)
+                )
 
                 if not click_ok:
                     # The click didn't succeed, so the page may still have been settling:
@@ -674,7 +780,9 @@ class Checker:
                                 "Button was %s on the first try; re-running the click test",
                                 click_outcome,
                             )
-                            click_ok, click_outcome = await self._click_test(page, fresh_handle)
+                            click_ok, click_outcome = await self._click_test(
+                                page, fresh_handle, timeout_ms=wait_ms(3000)
+                            )
                 click_inconclusive = click_outcome == "inconclusive"
 
             logger.debug("Button Click Check Result: %s", "Enabled" if click_ok else "Disabled or Not Found")
@@ -683,12 +791,18 @@ class Checker:
                 btn_info["click_inconclusive"] = click_inconclusive
         finally:
             try:
+                # Stop routing first, so requests still in flight aren't handed to
+                # _route_handler while the context closes.
+                await context.unroute_all(behavior="ignoreErrors")
+            except Exception:  # cleanup must go on to close the context
+                logger.debug("Could not remove the request filter during cleanup", exc_info=True)
+            try:
                 await context.close()
             except Exception:
                 logger.debug("Browser context was already closed during cleanup", exc_info=True)
         return btn_info, click_ok
 
-    async def _click_test(self, page, handle):
+    async def _click_test(self, page, handle, timeout_ms=3000):
         """Try clicking the add-to-cart button. Returns ``(click_ok, outcome)``.
 
         ``outcome`` is one of "clicked", "out_of_stock_text", "hidden", "disabled",
@@ -708,7 +822,7 @@ class Checker:
             # trial=True runs every check a real click would (attached, visible, stable,
             # enabled, and not covered by an overlay that would take the click) but
             # never clicks, so nothing is ever added to a cart.
-            await handle.click(timeout=3000, trial=True)
+            await handle.click(timeout=timeout_ms, trial=True)
             logger.debug("Trial click succeeded — button is usable")
             return True, "clicked"
         except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as e:
@@ -757,16 +871,24 @@ class Checker:
         return info
 
     async def _get_target_cart_button_with_timeout(self, url, attempt_timeout_seconds):
-        """Run a single Playwright check with a hard timeout, cancelling it if exceeded."""
+        """Run a single Playwright check with a hard timeout, cancelling it if exceeded.
+
+        The check is also given a deadline a little earlier than the timeout, so its own
+        waits normally run out first; the hard timeout is then only reached by a check
+        that is truly stuck (a hung browser).
+        """
+        reserve = min(_ATTEMPT_CLEANUP_RESERVE, attempt_timeout_seconds * 0.2)
+        deadline = asyncio.get_running_loop().time() + attempt_timeout_seconds - reserve
         try:
             return await asyncio.wait_for(
-                self.get_target_cart_button(url), timeout=attempt_timeout_seconds
+                self.get_target_cart_button(url, deadline=deadline),
+                timeout=attempt_timeout_seconds,
             )
         except asyncio.TimeoutError:
             # The cancelled check has already retired its browser (see
-            # get_target_cart_button), so the next attempt starts on a fresh one.
+            # get_target_cart_button), so any further check starts on a fresh one.
             logger.warning(
-                "Stock check timed out after %ss for %s; retrying on a fresh browser",
+                "Stock check timed out after %ss for %s; its browser is being replaced",
                 attempt_timeout_seconds,
                 url,
             )
@@ -802,18 +924,20 @@ class Checker:
                     url, attempt_timeout_seconds
                 )
                 if add_button is None and click_ok is None:
-                    # Bot-check overlay was never cleared; retry after a delay
+                    # Blocked (bot-check page or overlay, or HTTP 403/429); retry after a delay
                     if attempt < max_attempts:
                         logger.warning(
-                            "Bot-check blocked attempt %d/%d for %s; retrying in %ss…",
+                            "Retailer blocked attempt %d/%d for %s; retrying in %ss…",
                             attempt, max_attempts, url, blocked_retry_delay,
                         )
                         await asyncio.sleep(blocked_retry_delay)
                         continue
                     else:
-                        logger.error("All %d attempts blocked by bot-check for %s", max_attempts, url)
+                        logger.error("All %d attempts blocked by the retailer for %s", max_attempts, url)
                         return StockResult(
-                            StockStatus.BLOCKED, "Bot-check overlay blocked all attempts"
+                            StockStatus.BLOCKED,
+                            f"The retailer blocked all {max_attempts} attempts "
+                            "(bot check or access denied)",
                         )
                 break
             except Exception as exc:  # noqa: BLE001 - retry all transient checker failures

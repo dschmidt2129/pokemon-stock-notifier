@@ -10,13 +10,16 @@ from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 
 from backends import (
+    allow_webhook_retry_waits,
     build_webhook_payload,
     install_log_redaction,
     notify_desktop,
     notify_email,
     notify_webhook,
+    stop_webhook_retry_waits,
 )
 from checker import (
+    DEFAULT_ATTEMPT_TIMEOUT,
     DEFAULT_BLOCKED_RETRY_DELAY,
     BrowserUnavailableError,
     Checker,
@@ -138,6 +141,16 @@ def apply_logging_config(cfg):
     path = os.path.abspath(resolve_path(log_file))
     if any(getattr(handler, "baseFilename", None) == path for handler in root.handlers):
         return  # already logging there
+    # The handler opens the file only at the first message, and if that fails it prints
+    # a "--- Logging error ---" traceback for every message after it. Check it now.
+    try:
+        with open(path, "a", encoding="utf-8"):
+            pass
+    except OSError as exc:
+        raise ConfigError(
+            f"Can't write the log file {path} ({exc.strerror or exc}). Check that its "
+            'folder exists and is writable, or set log_file to "" to log to the console only'
+        ) from None
     handler = SafeRotatingFileHandler(
         path, maxBytes=LOG_FILE_MAX_BYTES, backupCount=LOG_FILE_BACKUPS, encoding="utf-8", delay=True
     )
@@ -488,7 +501,11 @@ async def run_test_alert():
     validate_config(cfg, products)
     apply_logging_config(cfg)
     install_log_redaction([cfg.get("webhook_url")])
-    return await send_test_alert(cfg)
+    allow_webhook_retry_waits()
+    try:
+        return await send_test_alert(cfg)
+    finally:
+        stop_webhook_retry_waits()  # Ctrl+C during a rate-limit wait exits at once
 
 
 def parse_args(argv=None):
@@ -523,7 +540,7 @@ async def main():
 
     cooldown_minutes = cfg.get("stock_notification_cooldown_minutes", 5)
     cooldown_seconds = cooldown_minutes * 60
-    checker_attempt_timeout = cfg.get("checker_attempt_timeout_seconds", 45)
+    checker_attempt_timeout = cfg.get("checker_attempt_timeout_seconds", DEFAULT_ATTEMPT_TIMEOUT)
     browser_concurrency = cfg.get("browser_concurrency", 2)
     checker = Checker(
         user_agent=cfg.get("user_agent"),
@@ -608,6 +625,7 @@ async def main():
     # copies would send every alert twice.
     lock_target = state_file or str(resolve_path(INSTANCE_LOCK_NAME))
     state_lock = StateLock(lock_target).acquire()
+    allow_webhook_retry_waits()
     try:
         # Fail now, with instructions, if Chromium can't start (e.g. not installed),
         # instead of reporting every product as "unknown" every round.
@@ -726,6 +744,9 @@ async def main():
 
             await asyncio.sleep(jittered_interval(interval, jitter_percent))
     finally:
+        # A webhook send waiting out a rate limit would otherwise delay exit by up to
+        # a minute (Python waits for its worker thread).
+        stop_webhook_retry_waits()
         _shutdown_desktop_notifications()
         await checker.aclose()
         if state_lock is not None:

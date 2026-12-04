@@ -63,6 +63,41 @@ def test_invalid_entries_are_ignored(tmp_path):
     assert last_alert == {url: 0.0 for url in URLS}
 
 
+@pytest.mark.parametrize("bad_time", ["NaN", "Infinity", "-Infinity"])
+def test_non_finite_alert_time_is_ignored(tmp_path, bad_time):
+    # json accepts NaN/Infinity; a NaN alert time would make the cooldown never pass.
+    path = tmp_path / "state.json"
+    path.write_text(
+        '{"products": {"%s": {"in_stock": true, "last_alert_time": %s}}}' % (URLS[0], bad_time),
+        encoding="utf-8",
+    )
+    in_stock, last_alert = load_state(str(path), [URLS[0]])
+    assert in_stock[URLS[0]] is True
+    assert last_alert[URLS[0]] == 0.0
+
+
+def test_restored_count_only_includes_entries_with_valid_values(tmp_path, caplog):
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps({"products": {URLS[0]: {"in_stock": True}, URLS[1]: {"in_stock": "yes"}}}),
+        encoding="utf-8",
+    )
+    with caplog.at_level("INFO", logger="state"):
+        load_state(str(path), URLS)
+    assert f"Restored stock state for 1 of {len(URLS)} product(s)" in caplog.text
+
+
+def test_lock_is_kept_when_writing_the_pid_fails(tmp_path):
+    state_file = tmp_path / "stock_state.json"
+    with patch("state.os.ftruncate", side_effect=OSError(28, "No space left on device")):
+        lock = StateLock(state_file).acquire()
+    try:
+        with pytest.raises(StateLockedError, match="already running"):
+            StateLock(state_file).acquire()
+    finally:
+        lock.release()
+
+
 def test_future_alert_time_is_clamped_to_now(tmp_path):
     path = str(tmp_path / "state.json")
     save_state(path, {URLS[0]: True}, {URLS[0]: 99_999.0})

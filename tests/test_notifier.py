@@ -571,6 +571,25 @@ async def test_main_passes_configured_retry_settings_to_checker():
     assert kwargs["max_attempts"] == 5 and kwargs["retry_delay"] == 1
 
 
+async def test_main_default_attempt_timeout_fits_the_checks_own_waits():
+    # Stops at the lock, right after the Checker is created.
+    with patch("notifier.Checker", return_value=MagicMock()) as checker_class, \
+         patch("notifier.load_config", return_value=_cfg("a")), \
+         patch("notifier.apply_logging_config"), \
+         patch("notifier.install_log_redaction"), \
+         patch("notifier.StateLock", side_effect=_StopLoop):
+        with pytest.raises(_StopLoop):
+            await main()
+    assert checker_class.call_args.kwargs["attempt_timeout_seconds"] == 75
+
+
+async def test_main_cuts_short_webhook_retry_waits_when_it_stops():
+    import backends
+
+    await _run_main(_cfg("a"), {"a": [OUT]}, [0], rounds=1)
+    assert backends._stop_retry_waits.is_set()
+
+
 def test_validate_config_rejects_non_string_state_file():
     products = [{"name": "Example", "url": "https://example.com"}]
     with pytest.raises(ValueError, match="state_file"):
@@ -1106,6 +1125,83 @@ def test_dotenv_with_byte_order_mark_keeps_first_setting(tmp_path):
     cfg = load_config(str(config_file), str(env_file))
     assert cfg["webhook_url"] == "https://discord.com/api/webhooks/1/abc"
     assert cfg["webhook_format"] == "slack"
+
+
+def test_config_yml_not_saved_as_utf8_is_a_config_error(tmp_path):
+    config_file = tmp_path / "config.yml"
+    # "Pokémon" saved by an editor using the Windows-1252 code page.
+    config_file.write_bytes("products:\n  - name: Pok\xe9mon\n".encode("cp1252"))
+    with pytest.raises(ConfigError, match="not saved as UTF-8"):
+        load_config(str(config_file), str(tmp_path / ".env"))
+
+
+def test_dotenv_not_saved_as_utf8_is_a_config_error_without_its_contents(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_bytes("EMAIL_PASSWORD=s\xe9cret\n".encode("cp1252"))
+    config_file = tmp_path / "config.yml"
+    config_file.write_text("products:\n  - name: E\n    url: https://www.target.com/p/x\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="not saved as UTF-8") as excinfo:
+        load_config(str(config_file), str(env_file))
+    assert "cret" not in str(excinfo.value)
+
+
+def test_email_password_in_config_yml_is_warned_about(tmp_path, caplog):
+    text = (
+        "products:\n  - name: E\n    url: https://www.target.com/p/x\n"
+        "email:\n  password: hunter2\n"
+    )
+    with caplog.at_level("WARNING", logger="config"):
+        _load_yaml_config(tmp_path, text)
+    assert "EMAIL_PASSWORD in the .env file" in caplog.text
+    assert "hunter2" not in caplog.text
+
+
+def test_non_text_top_level_key_does_not_crash_without_products_list(tmp_path):
+    cfg = _load_yaml_config(tmp_path, "1: x\nold_url: https://www.target.com/p/x\n")
+    assert build_product_list(cfg) == [{"name": "old_url", "url": "https://www.target.com/p/x"}]
+
+
+def test_numeric_product_name_becomes_text(tmp_path):
+    cfg = _load_yaml_config(
+        tmp_path,
+        "products:\n  - name: 151\n    url: https://www.target.com/p/a\n"
+        "  - name: ETB\n    url: https://www.target.com/p/b\n",
+    )
+    products = build_product_list(cfg)
+    assert products[0]["name"] == "151"
+    # The combined popup joins the names; a number there used to raise TypeError.
+    alerts = [(p["name"], p["url"], "d") for p in products]
+    assert desktop_summary(alerts) == ("2 products in stock", "151, ETB")
+
+
+@pytest.mark.parametrize("key", ["password", "smtp_server", "from", "username", "body"])
+def test_numeric_email_setting_is_rejected_without_showing_it(key):
+    email = {"smtp_server": "smtp.example.com", "from": "a@example.com", "to": "b@example.com"}
+    email[key] = 98765
+    with pytest.raises(ConfigError, match=f"'{key}' must be text") as excinfo:
+        validate_config({"email": email}, [{"name": "E", "url": "https://www.target.com/p/x"}])
+    assert "98765" not in str(excinfo.value)
+
+
+def test_numeric_email_to_is_rejected():
+    email = {"smtp_server": "smtp.example.com", "from": "a@example.com", "to": 5}
+    with pytest.raises(ConfigError, match="'to' must be"):
+        validate_config({"email": email}, [{"name": "E", "url": "https://www.target.com/p/x"}])
+
+
+def test_unwritable_log_file_is_a_config_error(tmp_path):
+    import logging
+
+    root = logging.getLogger()
+    old_level, old_handlers = root.level, list(root.handlers)
+    try:
+        with pytest.raises(ConfigError, match="Can't write the log file"):
+            apply_logging_config({"log_file": str(tmp_path / "no-such-folder" / "notifier.log")})
+        assert root.handlers == old_handlers  # no handler left printing errors
+    finally:
+        root.setLevel(old_level)
+        for name in notifier.PROJECT_LOGGERS:
+            logging.getLogger(name).setLevel(logging.NOTSET)
 
 
 def _load_yaml_config(tmp_path, text):

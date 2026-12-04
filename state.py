@@ -10,6 +10,7 @@ corrupt it. A missing, unreadable or malformed file just means starting fresh.
 import errno
 import json
 import logging
+import math
 import os
 import time
 from pathlib import Path
@@ -52,13 +53,21 @@ def load_state(path, urls):
         entry = products.get(url)
         if not isinstance(entry, dict):
             continue
+        found = False
         if isinstance(entry.get("in_stock"), bool):
             in_stock[url] = entry["in_stock"]
+            found = True
         alert_time = entry.get("last_alert_time")
-        if isinstance(alert_time, (int, float)) and not isinstance(alert_time, bool):
+        if (
+            isinstance(alert_time, (int, float))
+            and not isinstance(alert_time, bool)
+            and math.isfinite(alert_time)
+        ):
             # A time in the future (clock changed) would block repeat alerts; clamp it.
             last_alert_time[url] = min(float(alert_time), now)
-        restored += 1
+            found = True
+        # Count only entries that actually contributed a value, so the log is accurate.
+        restored += found
     logger.info("Restored stock state for %d of %d product(s) from %s", restored, len(urls), path)
     return in_stock, last_alert_time
 
@@ -146,9 +155,13 @@ class StateLock:
                 f"Another copy of the notifier is already running with this state file "
                 f"(locked: {self.path}). Stop it first, or give this copy its own state_file."
             ) from None
-        # Record who holds it, for anyone inspecting the file (informational only).
-        os.ftruncate(fd, 0)
-        os.write(fd, str(os.getpid()).encode())
+        # Record who holds it, for anyone inspecting the file. Informational only, so a
+        # failure here (e.g. a full disk) must not stop the notifier: the lock is held.
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode())
+        except OSError:
+            pass
         self._fd = fd
         return self
 

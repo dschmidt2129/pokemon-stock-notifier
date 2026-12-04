@@ -36,3 +36,13 @@ def _isolate_from_real_settings_env(monkeypatch):
     """
     for key in EMAIL_ENV_KEYS + WEBHOOK_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _webhook_retry_waits_allowed():
+    """main() stops webhook retry waits when it ends; start every test with them allowed."""
+    from backends import allow_webhook_retry_waits
+
+    allow_webhook_retry_waits()
+    yield
+    allow_webhook_retry_waits()
