@@ -1,10 +1,14 @@
 # Pokemon Stock Notifier
 
-Python app that polls product pages with a headless Chromium browser (via Playwright) and
-notifies you when an item comes into stock: desktop notification, webhook, and/or email.
+Python app that watches products and notifies you when an item comes into stock: desktop
+notification, webhook, and/or email.
 
-Target product pages are the supported provider. Walmart handling exists in the code but is
-**not currently working reliably** (see [Known limitations](#known-limitations)).
+Target is the supported store. Target products are checked through Target's own stock API
+(the one its product pages load their stock from): one small request per product, with a
+clear answer for shipping, pickup at your store and same-day delivery. Other stores are
+checked by loading the product page in a headless Chromium browser (via Playwright) and
+testing its add-to-cart button. Walmart handling exists in the code but is **not currently
+working reliably** (see [Known limitations](#known-limitations)).
 
 Developed and tested with Python 3.14.
 
@@ -36,9 +40,10 @@ Developed and tested with Python 3.14.
    python -m pip install -r requirements.txt
    ```
 
-3. Download the Chromium browser that Playwright drives. This is a separate step from
-   `pip install`; without it every check fails with "Executable doesn't exist" and no
-   alert is ever sent:
+3. Download the Chromium browser that Playwright drives. It is only used for products on
+   stores other than Target, but the notifier won't start such a product without it. This
+   is a separate step from `pip install`; without it every browser check fails with
+   "Executable doesn't exist" and no alert is ever sent:
 
    ```bash
    python -m playwright install chromium
@@ -48,14 +53,21 @@ Developed and tested with Python 3.14.
    active. If it runs under a different Python, it installs a build this project's
    Playwright won't use. Run it again after upgrading `playwright`.
 
-4. Edit `config.yml` and list the products to watch, each with a `name` and `url`:
+4. Edit `config.yml` and list the products to watch, each with a `name` and `url`. For
+   Target products, also set `target_store_id`, the store whose pickup stock is checked:
+   on target.com use **Find Stores**, open your store's page, and take the number at the
+   end of its address (for example `.../whitehall/1972` is `1972`):
 
    ```yaml
    products:
      - name: "Target Destined Rivals Booster Bundle"
        url: "https://www.target.com/p/.../-/A-94300067"
+   target_store_id: 1972
    interval_seconds: 60
    ```
+
+   A Target `url` must keep the product number at its end (`/-/A-94300067`); that is what
+   the stock API is asked about.
 
 5. (Optional) Set up a [Discord webhook](#webhook-notifications) and/or [email](#email-notifications),
    then [send a test alert](#testing-your-alerts) to check them.
@@ -81,7 +93,8 @@ the closest valid name.
   A second copy exits straight away with an error (two copies would overwrite each other's
   state and send every alert twice). The lock is released when the process ends, even
   after a crash.
-- Chromium is started once at startup. If it can't start (most often because it isn't
+- Chromium is started once at startup, when any product is on a store other than Target.
+  If it can't start (most often because it isn't
   installed for the current Playwright version), the notifier exits straight away and
   says to run `python -m playwright install chromium`, instead of reporting every product
   as `unknown`.
@@ -99,19 +112,20 @@ the closest valid name.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `products` | (required) | List of products, each a mapping with `name` and `url`. Each `url` must be unique and the full address copied from the browser (starting with `https://`). A product on a store other than Target or Walmart gets a startup warning, since its add-to-cart button won't be recognised. |
+| `products` | (required) | List of products, each a mapping with `name` and `url`. Each `url` must be unique and the full address copied from the browser (starting with `https://`); a Target `url` must end in the product number (`/-/A-12345678`). A product on a store other than Target or Walmart gets a startup warning, since its add-to-cart button won't be recognised. |
+| `target_store_id` | (required with Target products) | The Target store whose pickup stock is checked, e.g. `1972` (see [Setup](#setup) for finding it). Target's stock API needs a store for every request. |
 | `interval_seconds` | `30` | Seconds to wait between rounds. A round checks every product, so the real time between checks of one product is this plus the round's duration. Very low values make blocking by the retailer more likely. |
 | `interval_jitter_percent` | `15` | Vary each wait randomly by up to this percentage (0–50), so checks don't arrive at perfectly regular times, an easy automation signal. `0` turns it off. |
 | `stock_notification_cooldown_minutes` | `5` | While a product stays in stock, re-send the alert after this many minutes. `0` means alert only once, when the product changes to in stock. |
-| `checker_attempt_timeout_seconds` | `75` | Hard limit for one browser check of one product. The check's own waits (page load, button, Target's loading overlay, click test) add up to about 67 seconds at most; with a lower value they are shortened to fit, so a slow page may come back `unknown` more often. |
-| `checker_max_attempts` | `3` | Browser attempts per product per round before giving up (a crash, timeout or bot-check triggers another attempt). |
+| `checker_attempt_timeout_seconds` | `75` | Hard limit for one browser check of one product (stores other than Target). The check's own waits (page load, button, click test) add up to about 46 seconds at most; with a lower value they are shortened to fit, so a slow page may come back `unknown` more often. A Target stock API request has its own 15-second limit. |
+| `checker_max_attempts` | `3` | Attempts per product per round before giving up (a crash, timeout, error or bot-check block triggers another attempt). Applies to Target stock API requests too. |
 | `checker_retry_delay_seconds` | `3` | Pause between those attempts after an error. |
-| `checker_blocked_retry_delay_seconds` | `15` | Pause before another attempt after a bot-check page; retrying a challenge within seconds is usually blocked again. |
-| `browser_concurrency` | `2` | How many products are checked at the same time. Each one opens its own browser context and renderer processes, so raise it only after measuring memory use. |
+| `checker_blocked_retry_delay_seconds` | `15` | Pause before another attempt after a bot-check block (a challenge page, or a request Target's bot protection refused); retrying within seconds is usually blocked again. |
+| `browser_concurrency` | `2` | How many products are checked at the same time, Target stock API requests included. Each browser check opens its own browser context and renderer processes, so raise it only after measuring memory use; for Target, more requests at once makes blocking more likely. |
 | `notify_desktop` | `true` | Show a desktop notification. If that fails (e.g. no desktop session), the alert is printed to the console instead. |
 | `webhook_url` | `""` | Leave empty and set `WEBHOOK_URL` in `.env` instead, to keep it private. See [Webhook notifications](#webhook-notifications). |
 | `webhook_format` | `discord` | Payload format for `webhook_url`: `discord`, `slack`, or `json` (generic). Not case-sensitive. |
-| `user_agent` | `""` | User-Agent for the browser. Empty uses a desktop Chrome User-Agent with the installed Chromium's version, so it matches what the browser reports elsewhere. A custom value should claim the same Chrome version, or it is an easy bot signal. |
+| `user_agent` | `""` | User-Agent for the browser and for Target stock API requests. Empty uses a desktop Chrome User-Agent claiming the Chromium version this Playwright installs (the running browser's, for browser checks), so it matches what the browser reports elsewhere and stays current as Playwright is upgraded. A custom value should claim the same Chrome version, or it is an easy bot signal. |
 | `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. Only one running notifier can use a state file at a time (see [Running](#running)). |
 | `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. At `INFO` each check is one line; `DEBUG` adds the checker's step-by-step detail (buttons found, click test, timings) for diagnosing detection problems. It applies to the notifier's own messages; other libraries stay at `INFO` so their internals don't bury that detail. |
 | `log_file` | `notifier.log` | Also write the log to this file, rotated at about 1 MB with 3 old copies kept (`notifier.log.1` …). `""` logs to the console only. A file that can't be written (e.g. its folder doesn't exist) is reported at startup. Git-ignored; webhook URLs are masked in it too. On Windows the file can't be rotated while another program has it open (e.g. `Get-Content notifier.log -Wait`); rotation is then postponed, with a note in the file, and retried every minute. |
@@ -131,13 +145,19 @@ named after the key.
 
 Each check produces one of four results:
 
-- `in_stock`: an add-to-cart button was found and is usable. This triggers an alert.
-- `out_of_stock`: the button is disabled, hidden or labelled as out of stock, or the page has
-  no add-to-cart button and says "out of stock" / "sold out".
+- `in_stock`: for Target, the stock API says the item can be ordered now by shipping,
+  pickup at your store or same-day delivery (stock only on the store's shelf doesn't count,
+  but is listed in the details). For other stores, an add-to-cart button was found and is
+  usable. This triggers an alert.
+- `out_of_stock`: for Target, none of those can be ordered (the details list each one's
+  status). For other stores, the button is disabled, hidden or labelled as out of stock, or
+  the page has no add-to-cart button and says "out of stock" / "sold out". Target products
+  sold only through a drawing ("Enter the drawing") show as out of stock.
 - `unknown`: the result could not be determined (no button and no clear message, the click
   test failed for an unrelated reason, or every attempt errored).
 - `blocked`: the retailer showed a bot-check / challenge page, or refused the request (HTTP
-  403 access denied or 429 too many requests), on every attempt.
+  403 access denied, 429 too many requests, or Target's 435 bot-protection block), on every
+  attempt.
 
 `unknown` and `blocked` do not change the remembered stock state, so they never cause an
 alert or suppress the next one.
@@ -276,18 +296,26 @@ and `pytest-cov` (`setup.cfg` turns on a coverage report for every run).
 
 ## Known limitations
 
+- **Target's bot protection** (PerimeterX) refuses some stock API requests with HTTP 435,
+  more of them the more often you check: in testing, a burst of a few dozen requests in a
+  few minutes got every request blocked for a while. Blocked checks are retried after
+  `checker_blocked_retry_delay_seconds`, and a product blocked every attempt is paused (see
+  [Running](#running)). If many checks come back `blocked`, raise `interval_seconds`.
+  Loading Target pages in the browser doesn't avoid this: the page's stock section comes
+  from the same API and stays empty when it is blocked.
 - **Walmart** URLs are not currently detected reliably because of how Walmart loads its
   pages; their entries in `config.yml` are commented out until that is fixed. A Walmart
   product that is enabled gets a warning at startup.
-- Detection relies on heuristics: known add-to-cart button selectors and out-of-stock phrases
-  in `checker.py`. Retailers change their pages, so these may need updating; the checker logs
-  the button attributes it finds when no known selector matches (as a warning the first
+- For stores other than Target, detection relies on heuristics: known add-to-cart button
+  selectors (Walmart's own, then generic "add to cart" matches) and out-of-stock phrases in
+  `checker.py`. Retailers change their pages, so these may need updating; the checker logs
+  the buttons' identifiers it finds when no known selector matches (as a warning the first
   time for each product, then at DEBUG level until the button is found again, so a product
   page that never shows the button doesn't warn every round).
-- To decide whether the add-to-cart button is usable, the checker runs a **trial click**:
+- To decide whether an add-to-cart button is usable, the browser check runs a **trial click**:
   every check a real click makes (visible, enabled, not covered by an overlay) without
   actually clicking, so nothing is ever added to a cart.
-- The checker reduces obvious automation signals (it uses `playwright-stealth`, hides the
+- The browser check reduces obvious automation signals (it uses `playwright-stealth`, hides the
   `navigator.webdriver` flag, sends a User-Agent matching the real browser version and your
   OS, and varies the time between rounds) but does not solve CAPTCHAs or other challenges.
   When a challenge page such as "Robot or human?" is detected, the result is `blocked`. A

@@ -11,7 +11,9 @@ from checker import (
     default_user_agent,
 )
 
-URL = "https://www.target.com/p/some-product/-/A-12345"
+URL = "https://www.walmart.com/ip/some-product/12345"
+# The first (highest-priority) add-to-cart selector: Walmart's own.
+CART_SELECTOR = 'button[data-automation-id="add-to-cart"]'
 
 
 def _button(text="add to cart", aria_label="", hidden=False, page_stock_term=""):
@@ -21,7 +23,7 @@ def _button(text="add to cart", aria_label="", hidden=False, page_stock_term="")
         "aria_label": aria_label.strip(),
         "class": "",
         "id": "",
-        "data_test": "shippingButton",
+        "data_test": "",
         "page_stock_term": page_stock_term,
     }
 
@@ -29,7 +31,7 @@ def _button(text="add to cart", aria_label="", hidden=False, page_stock_term="")
 def _handle(text, *, visible=True, enabled=True, aria_label=""):
     handle = MagicMock()
     handle.inner_text = AsyncMock(return_value=text)
-    attributes = {"aria-label": aria_label, "data-test": "shippingButton"}
+    attributes = {"aria-label": aria_label, "data-automation-id": "add-to-cart"}
     handle.get_attribute = AsyncMock(side_effect=lambda name: attributes.get(name, ""))
     handle.is_visible = AsyncMock(return_value=visible)
     handle.is_enabled = AsyncMock(return_value=enabled)
@@ -40,7 +42,7 @@ class TestCheckerInit:
     def test_defaults(self):
         checker = Checker()
         assert checker.user_agent is None  # chosen per check from the browser version
-        # Room for the check's own waits (about 67s at most) to run out first.
+        # Room for the check's own waits (about 46s at most) to run out first.
         assert checker.attempt_timeout_seconds == 75
 
     def test_default_user_agent_matches_browser_major_version(self):
@@ -68,7 +70,7 @@ class TestCheckerInit:
 
     async def test_recaptcha_notice_on_a_product_page_is_not_a_bot_check(self):
         page = MagicMock()
-        page.title = AsyncMock(return_value="Pokemon Booster Bundle : Target")
+        page.title = AsyncMock(return_value="Pokemon Booster Bundle - Walmart.com")
         page.evaluate = AsyncMock(return_value="Add to cart. This site is protected by reCAPTCHA.")
         assert await Checker()._get_bot_check_signal(page) is None
 
@@ -79,8 +81,31 @@ class TestCheckerInit:
         assert await Checker()._get_bot_check_signal(page) == "captcha"
 
     @pytest.mark.parametrize("version", [None, "", "garbage", MagicMock()])
-    def test_default_user_agent_falls_back_for_unreadable_version(self, version):
-        assert "Chrome/" in default_user_agent(version)
+    def test_unreadable_browser_version_uses_playwrights_chromium_version(self, version):
+        with patch("checker.bundled_chromium_version", return_value="160.0.1.2"):
+            assert "Chrome/160.0.0.0 " in default_user_agent(version)
+
+    def test_user_agent_falls_back_when_no_version_is_known(self):
+        from checker import _FALLBACK_CHROME_MAJOR
+
+        with patch("checker.bundled_chromium_version", return_value=None):
+            assert f"Chrome/{_FALLBACK_CHROME_MAJOR}.0.0.0 " in default_user_agent(None)
+
+    def test_bundled_chromium_version_is_read_from_playwrights_browser_list(self, tmp_path):
+        from checker import bundled_chromium_version
+
+        driver = tmp_path / "driver" / "package"
+        driver.mkdir(parents=True)
+        (driver / "browsers.json").write_text(
+            '{"browsers": [{"name": "firefox", "browserVersion": "140.0"},'
+            ' {"name": "chromium", "browserVersion": "159.0.8154.6"}]}',
+            encoding="utf-8",
+        )
+        fake_playwright = MagicMock(__file__=str(tmp_path / "__init__.py"))
+        with patch.dict("sys.modules", {"playwright": fake_playwright}):
+            assert bundled_chromium_version() == "159.0.8154.6"
+        with patch.dict("sys.modules", {"playwright": MagicMock(__file__=str(tmp_path / "x" / "y"))}):
+            assert bundled_chromium_version() is None  # no browser list there
 
     def test_custom_values(self):
         checker = Checker(user_agent="TestAgent/2", attempt_timeout_seconds=12)
@@ -120,40 +145,41 @@ class TestSelectCartButtonHandle:
         alternative, buy = _handle("Find Alternative"), _handle("Add to cart")
         page = MagicMock()
         page.query_selector_all = AsyncMock(
-            side_effect=lambda selector: [alternative, buy]
-            if selector == 'button[data-test="shippingButton"]'
-            else []
+            side_effect=lambda selector: [alternative, buy] if selector == CART_SELECTOR else []
         )
 
         selector, handle = await Checker()._select_cart_button_handle(page)
 
-        assert selector == 'button[data-test="shippingButton"]'
+        assert selector == CART_SELECTOR
         assert handle is buy
 
     async def test_uses_visible_fallback_when_no_buy_button_exists(self):
         alternative = _handle("Find Alternative")
         page = MagicMock()
         page.query_selector_all = AsyncMock(
-            side_effect=lambda selector: [alternative]
-            if selector == 'button[data-test="shippingButton"]'
-            else []
+            side_effect=lambda selector: [alternative] if selector == CART_SELECTOR else []
         )
 
         selector, handle = await Checker()._select_cart_button_handle(page)
 
-        assert selector == 'button[data-test="shippingButton"]'
+        assert selector == CART_SELECTOR
         assert handle is alternative
+
+    async def test_generic_add_to_cart_label_matches_other_stores(self):
+        buy = _handle("Add to cart")
+        generic = 'button[aria-label*="add to cart" i]'
+        page = MagicMock()
+        page.query_selector_all = AsyncMock(
+            side_effect=lambda selector: [buy] if selector == generic else []
+        )
+
+        selector, handle = await Checker()._select_cart_button_handle(page)
+
+        assert selector == generic
+        assert handle is buy
 
 
 class TestWalmartSupport:
-    def test_walmart_urls_use_walmart_selectors(self):
-        selectors = Checker()._selectors_for_url("https://www.walmart.com/ip/example/123")
-        assert 'button[data-automation-id="add-to-cart"]' in selectors
-
-    def test_non_walmart_urls_keep_target_selectors(self):
-        selectors = Checker()._selectors_for_url("https://www.target.com/p/example/-/A-123")
-        assert selectors[0] == 'button[data-test="shippingButton"]'
-
     async def test_selects_walmart_add_to_cart_selector(self):
         buy = _handle("Add to cart")
         selector = 'button[data-automation-id="add-to-cart"]'
@@ -191,7 +217,6 @@ class TestWalmartSupport:
         page.evaluate.assert_awaited_once()
 
 
-TARGET_SHIPPING = 'button[data-test="shippingButton"]'
 
 
 def _clickable_handle(text="Add to cart", click_error=None, attribute_error=None):
@@ -213,15 +238,13 @@ def _fake_page(handles=(), page_texts=("Product page",), title="Product"):
     def evaluate(script):
         if "innerText" in script:
             return texts.pop(0) if len(texts) > 1 else texts[0]
-        if "data-floating-ui-portal" in script and "join" in script:
-            return ""  # no Target bot-check overlay
-        return []  # diagnostics: portal info / button data-test dump
+        return []  # diagnostics: the page's button identifiers
 
     page.evaluate = AsyncMock(side_effect=evaluate)
     page.wait_for_selector = AsyncMock()
     page.wait_for_load_state = AsyncMock()
     page.query_selector_all = AsyncMock(
-        side_effect=lambda selector: list(handles) if selector == TARGET_SHIPPING else []
+        side_effect=lambda selector: list(handles) if selector == CART_SELECTOR else []
     )
     return page
 
@@ -255,8 +278,8 @@ class TestPageCheckFlow:
         assert btn_info["click_inconclusive"] is False
         context.close.assert_awaited_once()
 
-    async def test_overlay_intercepting_click_means_unavailable(self):
-        error = PlaywrightError("<div data-floating-ui-portal> intercepts pointer events")
+    async def test_element_covering_the_button_means_unavailable(self):
+        error = PlaywrightError("<div class=\"modal\"> intercepts pointer events")
         (btn_info, click_ok), _ = await _run_page_check(_fake_page([_clickable_handle(click_error=error)]))
         assert click_ok is False
         assert btn_info["click_inconclusive"] is False
@@ -287,7 +310,7 @@ class TestPageCheckFlow:
         handles[0].click = AsyncMock(side_effect=rerender)
         page = _fake_page()
         page.query_selector_all = AsyncMock(
-            side_effect=lambda selector: list(handles) if selector == TARGET_SHIPPING else []
+            side_effect=lambda selector: list(handles) if selector == CART_SELECTOR else []
         )
         (btn_info, click_ok), _ = await _run_page_check(page)
         assert click_ok is True
@@ -305,58 +328,12 @@ class TestPageCheckFlow:
         handle.click.assert_awaited_once()
         assert btn_info["click_inconclusive"] is False
 
-    async def test_overlay_blocked_button_is_not_clicked_again(self):
-        error = PlaywrightError("<div data-floating-ui-portal> intercepts pointer events")
+    async def test_covered_button_is_not_clicked_again(self):
+        error = PlaywrightError("<div class=\"modal\"> intercepts pointer events")
         handle = _clickable_handle(click_error=error)
         (_, click_ok), _ = await _run_page_check(_fake_page([handle]))
         assert click_ok is False
         handle.click.assert_awaited_once()  # an overlay is a real answer, not retried
-
-    @staticmethod
-    def _page_with_loading_overlay(handles):
-        page = _fake_page(handles)
-        base_evaluate = page.evaluate.side_effect
-
-        def evaluate(script):
-            if "data-floating-ui-portal" in script and "join" in script:
-                return "almost there... thank you for your patience"
-            return base_evaluate(script)
-
-        page.evaluate = AsyncMock(side_effect=evaluate)
-        page.wait_for_function = AsyncMock()
-        return page
-
-    async def test_loading_overlay_is_waited_out_by_its_text_not_a_css_class(self):
-        page = self._page_with_loading_overlay([_clickable_handle()])
-        (_, click_ok), _ = await _run_page_check(page)
-        assert click_ok is True
-        page.wait_for_function.assert_awaited_once()
-        kwargs = page.wait_for_function.await_args.kwargs
-        assert "almost there" in kwargs["arg"]
-        waited_selectors = [c.args[0] for c in page.wait_for_selector.await_args_list]
-        assert not any("styles_" in selector for selector in waited_selectors)
-
-    async def test_loading_overlay_that_never_clears_is_blocked(self):
-        page = self._page_with_loading_overlay([_clickable_handle()])
-        page.wait_for_function = AsyncMock(side_effect=PlaywrightError("Timeout 8000ms exceeded"))
-        result, _ = await _run_page_check(page)
-        assert result == (None, None)
-
-    async def test_overlay_wait_cut_short_by_the_deadline_is_not_a_block(self):
-        # Out of time is a slow page, not a block: the attempt fails (and is retried)
-        # instead of being reported as blocked, which would pause the product.
-        from checker import AttemptOutOfTimeError
-
-        page = self._page_with_loading_overlay([_clickable_handle()])
-        page.wait_for_function = AsyncMock(side_effect=PlaywrightError("Timeout 2000ms exceeded"))
-        deadline = asyncio.get_running_loop().time() + 2
-        context = _fake_context(page)
-        browser = MagicMock(new_context=AsyncMock(return_value=context))
-        with patch("checker.stealth", MagicMock(apply_stealth_async=AsyncMock())):
-            with pytest.raises(AttemptOutOfTimeError):
-                await Checker()._run_cart_button_check(URL, browser, deadline=deadline)
-        assert page.wait_for_function.await_args.kwargs["timeout"] < 8000
-        context.close.assert_awaited_once()
 
     async def test_user_agent_follows_browser_version(self):
         context = _fake_context(_fake_page([_clickable_handle()]))
@@ -414,7 +391,7 @@ class TestCheckRobustness:
     async def test_route_handler_ignores_errors_after_context_closed(self, blocked):
         from checker import _route_handler
 
-        url = "https://www.google-analytics.com/x" if blocked else "https://www.target.com/p"
+        url = "https://www.google-analytics.com/x" if blocked else "https://www.walmart.com/ip/x/1"
         route = MagicMock(
             request=MagicMock(url=url, resource_type="script"),
             abort=AsyncMock(side_effect=PlaywrightError("Target page, context or browser has been closed")),
@@ -463,10 +440,10 @@ class TestCheckRobustness:
 
     async def test_attempt_gets_a_deadline_before_its_hard_timeout(self):
         checker = Checker()
-        checker.get_target_cart_button = AsyncMock(return_value=(_button(), True))
+        checker.check_page = AsyncMock(return_value=(_button(), True))
         before = asyncio.get_running_loop().time()
-        await checker._get_target_cart_button_with_timeout(URL, 75)
-        deadline = checker.get_target_cart_button.await_args.kwargs["deadline"]
+        await checker._check_page_with_timeout(URL, 75)
+        deadline = checker.check_page.await_args.kwargs["deadline"]
         assert before + 69 <= deadline <= before + 71  # 75s minus the 5s cleanup reserve
 
     async def test_missing_button_warning_is_logged_once_per_url(self, caplog):
@@ -498,9 +475,9 @@ class TestCheckRobustness:
         warnings = [r for r in caplog.records if "No known add-to-cart selector" in r.getMessage()]
         assert len(warnings) == 2
 
-    async def test_all_blocked_result_does_not_blame_only_the_overlay(self):
+    async def test_all_blocked_result_says_every_attempt_was_blocked(self):
         checker = Checker()
-        checker._get_target_cart_button_with_timeout = AsyncMock(return_value=(None, None))
+        checker._check_page_with_timeout = AsyncMock(return_value=(None, None))
         with patch("checker.asyncio.sleep", new_callable=AsyncMock):
             result = await checker.check(URL, max_attempts=2)
         assert result.status is StockStatus.BLOCKED
@@ -590,20 +567,20 @@ class TestRequestBlocking:
         assert _should_block_request(self._request(url, "script")) is True
 
     def test_does_not_block_page_whose_query_mentions_tracker_domain(self):
-        url = "https://www.target.com/p/item/-/A-123?ref=newrelic.com&src=clarity.ms"
+        url = "https://www.walmart.com/ip/item/123?ref=newrelic.com&src=clarity.ms"
         assert _should_block_request(self._request(url)) is False
 
     def test_does_not_block_lookalike_host(self):
         assert _should_block_request(self._request("https://notclarity.ms/x", "script")) is False
 
     def test_blocks_heavy_resource_types(self):
-        assert _should_block_request(self._request("https://www.target.com/a.png", "image")) is True
+        assert _should_block_request(self._request("https://www.walmart.com/a.png", "image")) is True
 
 
 class TestCheckResults:
     def _checker(self, result):
         checker = Checker()
-        checker._get_target_cart_button_with_timeout = AsyncMock(return_value=result)
+        checker._check_page_with_timeout = AsyncMock(return_value=result)
         return checker
 
     async def test_in_stock_when_click_succeeds(self):
@@ -634,19 +611,19 @@ class TestCheckResults:
 
     async def test_retries_bot_checks_after_the_longer_blocked_delay(self):
         checker = Checker()
-        checker._get_target_cart_button_with_timeout = AsyncMock(
+        checker._check_page_with_timeout = AsyncMock(
             side_effect=[(None, None), (None, None), (_button(), True)]
         )
         with patch("checker.asyncio.sleep", new_callable=AsyncMock) as sleep:
             result = await checker.check(URL, retry_delay=7, blocked_retry_delay=20)
         assert result.status is StockStatus.IN_STOCK
-        assert checker._get_target_cart_button_with_timeout.await_count == 3
+        assert checker._check_page_with_timeout.await_count == 3
         assert sleep.await_count == 2
         sleep.assert_awaited_with(20)  # not the 7s used after an ordinary error
 
     async def test_blocked_retry_delay_defaults_to_15_seconds(self):
         checker = Checker()
-        checker._get_target_cart_button_with_timeout = AsyncMock(
+        checker._check_page_with_timeout = AsyncMock(
             side_effect=[(None, None), (_button(), True)]
         )
         with patch("checker.asyncio.sleep", new_callable=AsyncMock) as sleep:
@@ -655,7 +632,7 @@ class TestCheckResults:
 
     async def test_returns_error_after_retry_exhaustion(self):
         checker = Checker()
-        checker._get_target_cart_button_with_timeout = AsyncMock(
+        checker._check_page_with_timeout = AsyncMock(
             side_effect=TimeoutError("timed out")
         )
         with patch("checker.asyncio.sleep", new_callable=AsyncMock):
@@ -666,15 +643,15 @@ class TestCheckResults:
 
     async def test_uses_instance_timeout_default(self):
         checker = Checker(attempt_timeout_seconds=17)
-        checker._get_target_cart_button_with_timeout = AsyncMock(return_value=(_button(), True))
+        checker._check_page_with_timeout = AsyncMock(return_value=(_button(), True))
         await checker.check(URL, max_attempts=1)
-        assert checker._get_target_cart_button_with_timeout.await_args.args[1] == 17
+        assert checker._check_page_with_timeout.await_args.args[1] == 17
 
 
 class TestCheck:
     async def _check(self, *results, **kwargs):
         checker = Checker()
-        checker._get_target_cart_button_with_timeout = AsyncMock(side_effect=list(results))
+        checker._check_page_with_timeout = AsyncMock(side_effect=list(results))
         with patch("checker.asyncio.sleep", new_callable=AsyncMock):
             return await checker.check(URL, **kwargs)
 
@@ -746,9 +723,9 @@ def _checker_with_fake_launches():
 class TestBrowserRecovery:
     async def test_timeout_raises_builtin_timeout_error(self):
         checker = Checker()
-        checker.get_target_cart_button = AsyncMock(side_effect=asyncio.TimeoutError)
+        checker.check_page = AsyncMock(side_effect=asyncio.TimeoutError)
         with pytest.raises(TimeoutError, match="exceeded 1s"):
-            await checker._get_target_cart_button_with_timeout(URL, 1)
+            await checker._check_page_with_timeout(URL, 1)
 
     async def test_hung_check_retires_browser_without_killing_sibling(self):
         checker, launched = _checker_with_fake_launches()
@@ -762,10 +739,10 @@ class TestBrowserRecovery:
 
         checker._run_cart_button_check = run
 
-        sibling = asyncio.create_task(checker.get_target_cart_button("sibling"))
+        sibling = asyncio.create_task(checker.check_page("sibling"))
         await asyncio.sleep(0)
         with pytest.raises(TimeoutError):
-            await checker._get_target_cart_button_with_timeout("hang", 0.05)
+            await checker._check_page_with_timeout("hang", 0.05)
 
         hung_browser = launched[0]
         # Retired, but not closed while the sibling is still using it.
@@ -774,7 +751,7 @@ class TestBrowserRecovery:
 
         # A new check gets a fresh browser immediately, without waiting for the sibling.
         sibling_may_finish.set()
-        await checker.get_target_cart_button("next")
+        await checker.check_page("next")
         assert len(launched) == 2
 
         # The sibling completes normally, then the retired browser is closed.
@@ -786,10 +763,10 @@ class TestBrowserRecovery:
     async def test_unused_disconnected_browser_is_replaced_and_closed(self):
         checker, launched = _checker_with_fake_launches()
         checker._run_cart_button_check = AsyncMock(return_value=(_button(), True))
-        await checker.get_target_cart_button(URL)
+        await checker.check_page(URL)
         launched[0].is_connected.return_value = False
 
-        await checker.get_target_cart_button(URL)
+        await checker.check_page(URL)
 
         assert len(launched) == 2
         launched[0].close.assert_awaited_once()

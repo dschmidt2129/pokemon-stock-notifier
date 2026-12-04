@@ -1,23 +1,26 @@
-from unittest.mock import AsyncMock, MagicMock, patch
-
-import pytest
-
 import asyncio
 import os
 import threading
 import time as time_module
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 import notifier
-from state import StateLock, StateLockedError
-
 from checker import BrowserUnavailableError, StockResult, StockStatus
-from config import ConfigError, build_product_list, load_config, parse_dotenv_line, validate_config
+from config import (
+    ConfigError,
+    build_product_list,
+    load_config,
+    parse_dotenv_line,
+    validate_config,
+)
 from notifier import (
     alert_retry_delay,
     apply_logging_config,
     blocked_pause_seconds,
-    desktop_summary,
     cli,
+    desktop_summary,
     jittered_interval,
     main,
     next_stock_state,
@@ -29,6 +32,7 @@ from notifier import (
     send_test_alert,
     should_alert,
 )
+from state import StateLock, StateLockedError
 
 IN, OUT, UNKNOWN, BLOCKED = (
     StockStatus.IN_STOCK, StockStatus.OUT_OF_STOCK, StockStatus.UNKNOWN, StockStatus.BLOCKED,
@@ -226,8 +230,21 @@ async def _run_main(
 
 
 def _url(key):
-    """A valid product URL for the short test key ``key`` ("a", "good", ...)."""
-    return f"https://www.target.com/p/{key}"
+    """A valid product URL for the short test key ``key`` ("a", "good", ...).
+
+    Not a Target URL: Target products go to the stock API checker, and these tests
+    drive the main loop through the (faked) browser checker.
+    """
+    return f"https://shop.example.com/p/{key}"
+
+
+# A Target product URL that passes validation, and a config with the store id that
+# Target products need.
+TARGET_URL = "https://www.target.com/p/x/-/A-1"
+
+
+def _with_store(cfg):
+    return {"target_store_id": 1972, **cfg}
 
 
 def _cfg(*keys, cooldown_minutes=1, state_file=""):
@@ -577,9 +594,8 @@ async def test_main_default_attempt_timeout_fits_the_checks_own_waits():
          patch("notifier.load_config", return_value=_cfg("a")), \
          patch("notifier.apply_logging_config"), \
          patch("notifier.install_log_redaction"), \
-         patch("notifier.StateLock", side_effect=_StopLoop):
-        with pytest.raises(_StopLoop):
-            await main()
+         patch("notifier.StateLock", side_effect=_StopLoop), pytest.raises(_StopLoop):
+        await main()
     assert checker_class.call_args.kwargs["attempt_timeout_seconds"] == 75
 
 
@@ -770,7 +786,7 @@ def test_validate_config_warns_about_unsupported_store(caplog):
     validate_config({}, [{"name": "Shop", "url": "https://www.bestbuy.com/site/x"}])
     assert "isn't a supported store" in caplog.text
     caplog.clear()
-    validate_config({}, [{"name": "T", "url": "https://www.target.com/p/x"}])
+    validate_config(_with_store({}), [{"name": "T", "url": TARGET_URL}])
     assert caplog.text == ""
 
 
@@ -780,9 +796,9 @@ def test_validate_config_warns_about_unsupported_store(caplog):
      "htps://discord.com/api/webhooks/1/SECRET"],
 )
 def test_validate_config_rejects_bad_webhook_url_without_echoing_it(webhook_url):
-    products = [{"name": "Example", "url": "https://www.target.com/p/x"}]
+    products = [{"name": "Example", "url": TARGET_URL}]
     with pytest.raises(ValueError, match="webhook URL") as excinfo:
-        validate_config({"webhook_url": webhook_url}, products)
+        validate_config(_with_store({"webhook_url": webhook_url}), products)
     assert "SECRET" not in str(excinfo.value)
     assert "SEC" not in str(excinfo.value)
 
@@ -954,11 +970,78 @@ async def test_main_checks_the_browser_before_the_first_round():
     checker.start.assert_awaited_once()
 
 
+async def _run_main_with_target(products, **extra_cfg):
+    """One round of main() with fake browser and Target API checkers. Returns both."""
+    def fake(name):
+        async def check(url, **kwargs):
+            return StockResult(StockStatus.OUT_OF_STOCK, f"{name} checked")
+        return MagicMock(
+            check=AsyncMock(side_effect=check), aclose=AsyncMock(), start=AsyncMock(),
+            close=MagicMock(), store_id="1972",
+        )
+
+    browser, target = fake("browser"), fake("api")
+    cfg = {**_cfg(), "products": products, "target_store_id": 1972, **extra_cfg}
+
+    async def stop(seconds):
+        raise _StopLoop
+
+    with patch("notifier.load_config", return_value=cfg), \
+         patch("notifier.Checker", return_value=browser), \
+         patch("notifier.TargetApiChecker", return_value=target) as target_cls, \
+         patch("notifier.install_log_redaction"), \
+         patch("notifier.apply_logging_config"), \
+         _temp_instance_lock(), \
+         patch("notifier.asyncio.sleep", side_effect=stop), pytest.raises(_StopLoop):
+        await main()
+    target_cls.assert_called_once_with(1972, user_agent=None)
+    return browser, target
+
+
+async def test_main_checks_target_products_through_the_api():
+    browser, target = await _run_main_with_target(
+        [{"name": "T", "url": TARGET_URL}, {"name": "S", "url": _url("s")}]
+    )
+    target.check.assert_awaited_once()
+    assert target.check.await_args.args == (TARGET_URL,)
+    browser.check.assert_awaited_once()
+    assert browser.check.await_args.args == (_url("s"),)
+    browser.start.assert_awaited_once()  # another store still needs the browser
+    target.close.assert_called_once()
+
+
+async def test_main_round_limit_covers_target_requests_with_a_short_browser_timeout():
+    # A Target request may take its full request timeout, even when the browser's
+    # attempt timeout is set lower: the round must not be cut off before that.
+    from target_api import DEFAULT_REQUEST_TIMEOUT
+
+    real_run_round = notifier.run_round
+    timeouts = []
+
+    async def capture(products, check_one, timeout):
+        timeouts.append(timeout)
+        return await real_run_round(products, check_one, timeout)
+
+    with patch("notifier.run_round", side_effect=capture):
+        await _run_main_with_target(
+            [{"name": "T", "url": TARGET_URL}],
+            checker_attempt_timeout_seconds=5,
+            checker_max_attempts=1,
+        )
+    assert timeouts and timeouts[0] >= DEFAULT_REQUEST_TIMEOUT
+
+
+async def test_main_does_not_start_the_browser_when_every_product_is_on_target():
+    browser, target = await _run_main_with_target([{"name": "T", "url": TARGET_URL}])
+    browser.start.assert_not_awaited()
+    browser.check.assert_not_awaited()
+    target.check.assert_awaited_once()
+
+
 async def test_main_without_state_file_still_allows_only_one_copy(tmp_path):
     lock_name = str(tmp_path / "notifier")
-    with StateLock(lock_name):
-        with pytest.raises(StateLockedError):
-            await _run_main(_cfg("a"), {"a": [IN]}, [0], rounds=1, lock_name=lock_name)
+    with StateLock(lock_name), pytest.raises(StateLockedError):
+        await _run_main(_cfg("a"), {"a": [IN]}, [0], rounds=1, lock_name=lock_name)
 
 
 def test_jittered_interval_stays_within_range():
@@ -969,9 +1052,8 @@ def test_jittered_interval_stays_within_range():
 
 async def test_main_refuses_a_state_file_already_in_use(tmp_path):
     state_file = str(tmp_path / "stock_state.json")
-    with StateLock(state_file):
-        with pytest.raises(StateLockedError):
-            await _run_main(_cfg("a", state_file=state_file), {"a": [IN]}, [0], rounds=1)
+    with StateLock(state_file), pytest.raises(StateLockedError):
+        await _run_main(_cfg("a", state_file=state_file), {"a": [IN]}, [0], rounds=1)
     # Released by the other holder: runs normally (and releases it again on exit).
     alerts, _ = await _run_main(_cfg("a", state_file=state_file), {"a": [IN]}, [0], rounds=1)
     assert alerts.await_count == 1
@@ -1110,7 +1192,7 @@ def test_apply_logging_config_empty_log_file_adds_no_handler():
 )
 def test_validate_config_rejects_bad_new_settings(cfg, message):
     with pytest.raises(ConfigError, match=message):
-        validate_config(cfg, [{"name": "E", "url": "https://www.target.com/p/x"}])
+        validate_config(_with_store(cfg), [{"name": "E", "url": TARGET_URL}])
 
 
 def test_dotenv_with_byte_order_mark_keeps_first_setting(tmp_path):
@@ -1179,14 +1261,14 @@ def test_numeric_email_setting_is_rejected_without_showing_it(key):
     email = {"smtp_server": "smtp.example.com", "from": "a@example.com", "to": "b@example.com"}
     email[key] = 98765
     with pytest.raises(ConfigError, match=f"'{key}' must be text") as excinfo:
-        validate_config({"email": email}, [{"name": "E", "url": "https://www.target.com/p/x"}])
+        validate_config(_with_store({"email": email}), [{"name": "E", "url": TARGET_URL}])
     assert "98765" not in str(excinfo.value)
 
 
 def test_numeric_email_to_is_rejected():
     email = {"smtp_server": "smtp.example.com", "from": "a@example.com", "to": 5}
     with pytest.raises(ConfigError, match="'to' must be"):
-        validate_config({"email": email}, [{"name": "E", "url": "https://www.target.com/p/x"}])
+        validate_config(_with_store({"email": email}), [{"name": "E", "url": TARGET_URL}])
 
 
 def test_unwritable_log_file_is_a_config_error(tmp_path):

@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import yaml
 
 from backends import WEBHOOK_FORMATS, email_is_encrypted, parse_recipients
+from stores import host_matches, hostname, is_target_url, tcin_from_url
 
 EMAIL_ENV_KEYS = (
     "SMTP_SERVER",
@@ -28,7 +29,8 @@ WEBHOOK_ENV_KEYS = ("WEBHOOK_URL", "WEBHOOK_FORMAT")
 # resolved against this, not the current working directory.
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_STATE_FILE = "stock_state.json"
-# Stores whose add-to-cart buttons checker.py knows how to find.
+# Stores the notifier knows how to check: Target through its stock API (target_api.py),
+# Walmart through its add-to-cart button (checker.py).
 SUPPORTED_STORE_DOMAINS = ("target.com", "walmart.com")
 # Supported stores whose detection is known not to work reliably yet, with the reason.
 UNRELIABLE_STORE_DOMAINS = {
@@ -54,6 +56,7 @@ KNOWN_SETTINGS = (
     "webhook_url",
     "webhook_format",
     "user_agent",
+    "target_store_id",
     "state_file",
     "log_level",
     "log_file",
@@ -416,15 +419,15 @@ def validate_config(cfg, products):
                 f"Product {product.get('name')!r} has an invalid url {url!r}: use the full "
                 "address from the browser, starting with https://"
             )
-        host = (urlparse(url).hostname or "").lower()
+        host = hostname(url)
         unreliable = next(
             (reason for domain, reason in UNRELIABLE_STORE_DOMAINS.items()
-             if host == domain or host.endswith("." + domain)),
+             if host_matches(host, domain)),
             None,
         )
         if unreliable:
             logger.warning("Product %r: %s", product.get("name"), unreliable)
-        elif not any(host == domain or host.endswith("." + domain) for domain in SUPPORTED_STORE_DOMAINS):
+        elif not any(host_matches(host, domain) for domain in SUPPORTED_STORE_DOMAINS):
             logger.warning(
                 "Product %r is on %s, which isn't a supported store (%s); its add-to-cart "
                 "button probably won't be recognised, so it may never be reported in stock",
@@ -440,6 +443,25 @@ def validate_config(cfg, products):
                 "each product needs a unique url"
             )
         seen_urls[url] = product.get("name")
+        if is_target_url(url) and not tcin_from_url(url):
+            raise ConfigError(
+                f"Product {product.get('name')!r} has a Target url without the product "
+                "number (the /-/A-12345678 part at the end); copy the full address from "
+                "the product page"
+            )
+
+    store_id = cfg.get("target_store_id")
+    if store_id is not None and not (
+        (_is_int(store_id) and store_id > 0) or (isinstance(store_id, str) and store_id.isdigit())
+    ):
+        raise ConfigError("target_store_id must be a Target store number, such as 1972")
+    if store_id is None and any(is_target_url(product["url"]) for product in products):
+        raise ConfigError(
+            "target_store_id is missing: Target products are checked through Target's stock "
+            "API, which needs the store whose pickup stock to check. Find your store on "
+            "target.com (Find Stores); the number at the end of its page address goes in "
+            "config.yml, e.g. target_store_id: 1972"
+        )
 
     max_attempts = cfg.get("checker_max_attempts")
     if max_attempts is not None and (not _is_int(max_attempts) or max_attempts <= 0):

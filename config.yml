@@ -47,6 +47,7 @@ products:
     url: "https://www.target.com/p/pok-233-mon-trading-card-game-first-partner-illustration-collection-8212-series-3/-/A-1011960739"
   # - name: "Target Test Product"
   #   url: "https://www.target.com/p/pokemon-scarlet-violet-destined-rivals-build-battle-box/-/A-1003610291#lnk=sametab"
+target_store_id: 1978  # Target store for pickup stock (Graceland, Clintonville); the number at the end of the store's page on target.com
 interval_seconds: 60  # pause after each round of checks; lower values raise the risk of being blocked
 notify_desktop: true
 # state_file: "stock_state.json"  # default; remembers stock/alerts across restarts ("" disables)

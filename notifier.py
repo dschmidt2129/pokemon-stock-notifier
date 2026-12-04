@@ -35,6 +35,8 @@ from config import (
     validate_config,
 )
 from state import StateLock, StateLockedError, load_state, save_state
+from stores import is_target_url
+from target_api import DEFAULT_REQUEST_TIMEOUT, TargetApiChecker
 
 logger = logging.getLogger(__name__)
 
@@ -546,6 +548,15 @@ async def main():
         user_agent=cfg.get("user_agent"),
         attempt_timeout_seconds=checker_attempt_timeout,
     )
+    # Target products are checked through Target's stock API rather than the browser;
+    # the browser is only used (and started) for the other stores.
+    on_target = [is_target_url(product["url"]) for product in products]
+    needs_browser = not all(on_target)
+    target_checker = (
+        TargetApiChecker(cfg["target_store_id"], user_agent=cfg.get("user_agent"))
+        if any(on_target)
+        else None
+    )
     # Restore what was in stock and when it was last alerted, so a restart doesn't
     # re-alert everything that is in stock (an empty state_file disables this).
     state_file = cfg.get("state_file", DEFAULT_STATE_FILE)
@@ -561,20 +572,30 @@ async def main():
     logger.info("Starting notifier for %s products (every %ss)", len(products), interval)
     for product in products:
         logger.info(" - %s: %s", product["name"], product["url"])
+    if target_checker is not None:
+        logger.info(
+            "Target products are checked through Target's stock API (pickup store %s)",
+            target_checker.store_id,
+        )
 
     max_concurrent = min(len(products), browser_concurrency)
     semaphore = asyncio.Semaphore(max_concurrent)
 
     # Size the round cap from the worst case: every product exhausting all retries
-    # (each attempt is already hard-capped by checker_attempt_timeout), run in
-    # batches of max_concurrent, plus a little slack for context setup/teardown.
+    # (each attempt is already hard-capped: a browser check by checker_attempt_timeout,
+    # a Target stock API request by its request timeout), run in batches of
+    # max_concurrent, plus a little slack for context setup/teardown.
     max_attempts = cfg.get("checker_max_attempts", 3)
     retry_delay = cfg.get("checker_retry_delay_seconds", 3)
     blocked_retry_delay = cfg.get(
         "checker_blocked_retry_delay_seconds", DEFAULT_BLOCKED_RETRY_DELAY
     )
+    attempt_cap = max(
+        checker_attempt_timeout if needs_browser else 0,
+        DEFAULT_REQUEST_TIMEOUT if target_checker is not None else 0,
+    )
     worst_case_per_check = (
-        max_attempts * checker_attempt_timeout
+        max_attempts * attempt_cap
         + (max_attempts - 1) * max(retry_delay, blocked_retry_delay)
     )
     batches = math.ceil(len(products) / max_concurrent)
@@ -584,7 +605,10 @@ async def main():
     async def _check(product):
         async with semaphore:
             try:
-                result = await checker.check(
+                product_checker = (
+                    target_checker if is_target_url(product["url"]) else checker
+                )
+                result = await product_checker.check(
                     product["url"],
                     max_attempts=max_attempts,
                     retry_delay=retry_delay,
@@ -629,7 +653,8 @@ async def main():
     try:
         # Fail now, with instructions, if Chromium can't start (e.g. not installed),
         # instead of reporting every product as "unknown" every round.
-        await checker.start()
+        if needs_browser:
+            await checker.start()
         last_in_stock, last_notification_time = load_state(state_file, urls)
         saved_state = (dict(last_in_stock), dict(last_notification_time))
 
@@ -749,6 +774,8 @@ async def main():
         stop_webhook_retry_waits()
         _shutdown_desktop_notifications()
         await checker.aclose()
+        if target_checker is not None:
+            target_checker.close()
         if state_lock is not None:
             state_lock.release()
 
