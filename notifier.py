@@ -12,7 +12,8 @@ from backends import (
     notify_webhook,
 )
 from checker import Checker, StockStatus
-from config import build_product_list, load_config, validate_config
+from config import DEFAULT_STATE_FILE, build_product_list, load_config, validate_config
+from state import load_state, save_state
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -198,17 +199,18 @@ async def main():
 
     cooldown_minutes = cfg.get("stock_notification_cooldown_minutes", 5)
     cooldown_seconds = cooldown_minutes * 60
-    check_delay = cfg.get("check_delay_seconds", 5)
     checker_attempt_timeout = cfg.get("checker_attempt_timeout_seconds", 45)
     browser_concurrency = cfg.get("browser_concurrency", 2)
     checker = Checker(
         user_agent=cfg.get("user_agent"),
-        load_wait=check_delay,
         attempt_timeout_seconds=checker_attempt_timeout,
-        browser_concurrency=browser_concurrency,
     )
-    last_in_stock = {product["url"]: False for product in products}
-    last_notification_time = {product["url"]: 0.0 for product in products}
+    # Restore what was in stock and when it was last alerted, so a restart doesn't
+    # re-alert everything that is in stock (an empty state_file disables this).
+    state_file = cfg.get("state_file", DEFAULT_STATE_FILE)
+    urls = [product["url"] for product in products]
+    last_in_stock, last_notification_time = load_state(state_file, urls)
+    saved_state = (dict(last_in_stock), dict(last_notification_time))
 
     logger.info("Starting notifier for %s products (every %ss)", len(products), interval)
     for product in products:
@@ -283,6 +285,10 @@ async def main():
                     last_notification_time[url] = now
 
                 last_in_stock[url] = next_stock_state(result.status, last_in_stock[url])
+
+            current_state = (last_in_stock, last_notification_time)
+            if current_state != saved_state and save_state(state_file, *current_state):
+                saved_state = (dict(last_in_stock), dict(last_notification_time))
 
             await asyncio.sleep(interval)
     finally:

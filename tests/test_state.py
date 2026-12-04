@@ -1,0 +1,76 @@
+import json
+from unittest.mock import patch
+
+from state import load_state, save_state
+
+URLS = ["https://t.example/a", "https://t.example/b"]
+
+
+def test_missing_file_starts_fresh(tmp_path):
+    in_stock, last_alert = load_state(str(tmp_path / "none.json"), URLS)
+    assert in_stock == {url: False for url in URLS}
+    assert last_alert == {url: 0.0 for url in URLS}
+
+
+def test_empty_path_disables_persistence(tmp_path):
+    assert load_state("", URLS) == ({u: False for u in URLS}, {u: 0.0 for u in URLS})
+    assert save_state("", {URLS[0]: True}, {URLS[0]: 1.0}) is False
+
+
+def test_round_trip(tmp_path):
+    path = str(tmp_path / "state.json")
+    assert save_state(path, {URLS[0]: True, URLS[1]: False}, {URLS[0]: 500.0, URLS[1]: 0.0})
+
+    with patch("state.time.time", return_value=1000):
+        in_stock, last_alert = load_state(path, URLS)
+
+    assert in_stock == {URLS[0]: True, URLS[1]: False}
+    assert last_alert == {URLS[0]: 500.0, URLS[1]: 0.0}
+    assert not (tmp_path / "state.json.tmp").exists()  # temp file renamed into place
+
+
+def test_products_added_or_removed_since_last_run(tmp_path):
+    path = str(tmp_path / "state.json")
+    save_state(path, {"https://old.example/x": True, URLS[0]: True}, {URLS[0]: 10.0})
+
+    with patch("state.time.time", return_value=1000):
+        in_stock, last_alert = load_state(path, URLS)
+
+    assert set(in_stock) == set(URLS)  # removed product dropped
+    assert in_stock[URLS[0]] is True  # kept product restored
+    assert in_stock[URLS[1]] is False  # new product starts fresh
+
+
+def test_corrupt_file_starts_fresh_with_warning(tmp_path, caplog):
+    path = tmp_path / "state.json"
+    path.write_text("{not json", encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        in_stock, _ = load_state(str(path), URLS)
+    assert in_stock == {url: False for url in URLS}
+    assert "starting fresh" in caplog.text
+
+
+def test_invalid_entries_are_ignored(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps({"products": {URLS[0]: {"in_stock": "yes", "last_alert_time": True}, URLS[1]: 5}}),
+        encoding="utf-8",
+    )
+    in_stock, last_alert = load_state(str(path), URLS)
+    assert in_stock == {url: False for url in URLS}
+    assert last_alert == {url: 0.0 for url in URLS}
+
+
+def test_future_alert_time_is_clamped_to_now(tmp_path):
+    path = str(tmp_path / "state.json")
+    save_state(path, {URLS[0]: True}, {URLS[0]: 99_999.0})
+    with patch("state.time.time", return_value=1000.0):
+        _, last_alert = load_state(path, [URLS[0]])
+    assert last_alert[URLS[0]] == 1000.0
+
+
+def test_save_failure_is_reported_not_raised(tmp_path, caplog):
+    path = tmp_path / "missing-dir" / "state.json"  # parent doesn't exist
+    with caplog.at_level("WARNING"):
+        assert save_state(str(path), {URLS[0]: True}, {URLS[0]: 1.0}) is False
+    assert "Could not save stock state" in caplog.text

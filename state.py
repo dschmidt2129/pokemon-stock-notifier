@@ -1,0 +1,87 @@
+"""Stock state that survives restarts.
+
+For each product URL the notifier remembers whether it was last seen in stock and when
+the last alert was sent. Without this, every restart forgets both, so anything in stock
+is alerted again immediately, ignoring the cooldown.
+
+The file is JSON, written atomically (temp file + rename) so a crash mid-write can't
+corrupt it. A missing, unreadable or malformed file just means starting fresh.
+"""
+import json
+import logging
+import os
+import time
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+STATE_VERSION = 1
+
+
+def _fresh(urls):
+    return {url: False for url in urls}, {url: 0.0 for url in urls}
+
+
+def load_state(path, urls):
+    """Return ``(in_stock, last_alert_time)`` dicts covering exactly ``urls``.
+
+    Values come from ``path`` where present and valid; anything else uses the
+    defaults (not in stock, never alerted). Entries for products no longer
+    configured are ignored.
+    """
+    in_stock, last_alert_time = _fresh(urls)
+    if not path:
+        return in_stock, last_alert_time
+    state_path = Path(path)
+    if not state_path.is_file():
+        return in_stock, last_alert_time
+
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        products = data["products"]
+        if not isinstance(products, dict):
+            raise TypeError("'products' is not a mapping")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Could not read stock state from %s (%s); starting fresh", path, exc)
+        return in_stock, last_alert_time
+
+    now = time.time()
+    restored = 0
+    for url in urls:
+        entry = products.get(url)
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("in_stock"), bool):
+            in_stock[url] = entry["in_stock"]
+        alert_time = entry.get("last_alert_time")
+        if isinstance(alert_time, (int, float)) and not isinstance(alert_time, bool):
+            # A time in the future (clock changed) would block repeat alerts; clamp it.
+            last_alert_time[url] = min(float(alert_time), now)
+        restored += 1
+    logger.info("Restored stock state for %d of %d product(s) from %s", restored, len(urls), path)
+    return in_stock, last_alert_time
+
+
+def save_state(path, in_stock, last_alert_time):
+    """Write the state for every product in ``in_stock`` to ``path``. Never raises.
+
+    Returns True if the file was written.
+    """
+    if not path:
+        return False
+    data = {
+        "version": STATE_VERSION,
+        "products": {
+            url: {"in_stock": in_stock[url], "last_alert_time": last_alert_time.get(url, 0.0)}
+            for url in in_stock
+        },
+    }
+    state_path = Path(path)
+    temp_path = state_path.with_name(state_path.name + ".tmp")
+    try:
+        temp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(temp_path, state_path)
+    except OSError as exc:
+        logger.warning("Could not save stock state to %s: %s", path, exc)
+        return False
+    return True

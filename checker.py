@@ -32,7 +32,6 @@ _CART_BUTTON_DATA_TESTS = [
     "fulfillmentAddToCartButton",
 ]
 _CART_BUTTON_SELECTORS = [f'button[data-test="{dt}"]' for dt in _CART_BUTTON_DATA_TESTS]
-_CART_BUTTON_COMBINED = ", ".join(_CART_BUTTON_SELECTORS)
 _WALMART_CART_BUTTON_SELECTORS = [
     'button[data-automation-id="add-to-cart"]',
     'button[data-automation-id="atc-button"]',
@@ -126,22 +125,12 @@ class Checker:
     of launching/closing a whole browser process per product per round.
     """
 
-    # buffer wait is not working when checking the page contents.  need to find different solution
-    def __init__(
-        self,
-        user_agent=None,
-        timeout=10,
-        load_wait=0,
-        buffer_wait=0,
-        attempt_timeout_seconds=45,
-        browser_concurrency=2,
-    ):
+    def __init__(self, user_agent=None, timeout=10, attempt_timeout_seconds=45):
+        # How many checks run at once is limited by the caller (see notifier.py's
+        # browser_concurrency semaphore), not by the Checker.
         self.user_agent = user_agent or _DEFAULT_USER_AGENT
         self.timeout = timeout
-        self.load_wait = load_wait
-        self.buffer_wait = buffer_wait
         self.attempt_timeout_seconds = attempt_timeout_seconds
-        self.browser_concurrency = browser_concurrency
         self._playwright = None
         self._browser = None
         self._browser_lock = asyncio.Lock()
@@ -590,7 +579,7 @@ class Checker:
             logger.info("Button Click Check Result: %s", "Enabled" if click_ok else "Disabled or Not Found")
 
             # Extract button attributes directly from the Playwright handle —
-            # avoids serialising the full page HTML and parsing it with BeautifulSoup.
+            # avoids serialising and parsing the full page HTML.
             if element_handle:
                 try:
                     # Re-evaluate the active cart control after any page re-render.

@@ -1,5 +1,9 @@
 .env
 
+# Notifier runtime state (remembered stock status / alert times)
+stock_state.json
+stock_state.json.tmp
+
 .vscode/
 
 # Byte-compiled / optimized / DLL files

@@ -20,6 +20,9 @@ EMAIL_ENV_KEYS = (
     "EMAIL_USE_SSL",
 )
 WEBHOOK_ENV_KEYS = ("WEBHOOK_URL", "WEBHOOK_FORMAT")
+DEFAULT_STATE_FILE = "stock_state.json"
+# Settings that used to exist but never did anything; warned about, otherwise ignored.
+_REMOVED_KEYS = ("check_delay_seconds",)
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +141,9 @@ def load_config(path="config.yml", env_path=".env"):
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
 
+    for key in _REMOVED_KEYS:
+        if key in cfg:
+            logger.warning("%s in %s no longer has any effect; it can be removed", key, path)
     if cfg.get("webhook_url"):
         logger.warning(
             "webhook_url is set in %s, which is tracked by git; move it to WEBHOOK_URL in "
@@ -220,10 +226,6 @@ def validate_config(cfg, products):
                 "stock_notification_cooldown_minutes must be a non-negative integer"
             )
 
-    if cfg.get("check_delay_seconds") is not None:
-        if not _is_int(cfg["check_delay_seconds"]) or cfg["check_delay_seconds"] < 0:
-            raise ValueError("check_delay_seconds must be a non-negative integer")
-
     if cfg.get("checker_attempt_timeout_seconds") is not None:
         attempt_timeout = cfg["checker_attempt_timeout_seconds"]
         if not _is_int(attempt_timeout) or attempt_timeout <= 0:
@@ -233,6 +235,12 @@ def validate_config(cfg, products):
         browser_concurrency = cfg["browser_concurrency"]
         if not _is_int(browser_concurrency) or browser_concurrency <= 0:
             raise ValueError("browser_concurrency must be a positive integer")
+
+    state_file = cfg.get("state_file")
+    if state_file is not None and not isinstance(state_file, str):
+        raise ValueError(  # noqa: TRY004 - config validation exposes ValueError consistently
+            "state_file must be a file path (or \"\" to disable saving stock state)"
+        )
 
     webhook_format = cfg.get("webhook_format")
     if webhook_format is not None and webhook_format not in WEBHOOK_FORMATS:

@@ -170,6 +170,13 @@ async def _run_main(cfg, statuses, times, rounds, alert_error=None):
     checker = MagicMock(check=AsyncMock(side_effect=check), aclose=AsyncMock())
     rounds_done = 0
 
+    # time.time is one function shared by every module (notifier, state, ...), so the
+    # fake clock hands out ``times`` in order and then keeps returning the last one.
+    remaining_times = list(times)
+
+    def clock():
+        return remaining_times.pop(0) if len(remaining_times) > 1 else remaining_times[0]
+
     async def fake_sleep(seconds):
         nonlocal rounds_done
         rounds_done += 1
@@ -180,19 +187,47 @@ async def _run_main(cfg, statuses, times, rounds, alert_error=None):
          patch("notifier.Checker", return_value=checker), \
          patch("notifier.install_log_redaction"), \
          patch("notifier.send_alerts", AsyncMock(side_effect=alert_error)) as alerts, \
-         patch("notifier.time.time", side_effect=times), \
+         patch("notifier.time.time", side_effect=clock), \
          patch("notifier.asyncio.sleep", side_effect=fake_sleep):
         with pytest.raises(_StopLoop):
             await main()
     return alerts, checker
 
 
-def _cfg(*urls, cooldown_minutes=1):
+def _cfg(*urls, cooldown_minutes=1, state_file=""):
     return {
         "products": [{"name": f"P-{url}", "url": url} for url in urls],
         "stock_notification_cooldown_minutes": cooldown_minutes,
         "notify_desktop": False,
+        "state_file": state_file,  # "" = don't persist (never write into the repo)
     }
+
+
+async def test_main_restart_does_not_realert_within_cooldown(tmp_path):
+    state_file = str(tmp_path / "stock_state.json")
+    cfg = _cfg("a", cooldown_minutes=5, state_file=state_file)
+
+    # First run: product comes into stock -> one alert, state saved.
+    alerts, _ = await _run_main(cfg, {"a": [IN]}, [1000], rounds=1)
+    assert alerts.await_count == 1
+
+    # Restart 2 minutes later, still in stock: inside the cooldown, so no new alert.
+    alerts, _ = await _run_main(cfg, {"a": [IN]}, [1120], rounds=1)
+    assert alerts.await_count == 0
+
+    # Restart after the cooldown, still in stock: the normal repeat alert.
+    alerts, _ = await _run_main(cfg, {"a": [IN]}, [1400], rounds=1)
+    assert alerts.await_count == 1
+
+
+async def test_main_restart_alerts_when_product_was_out_of_stock(tmp_path):
+    state_file = str(tmp_path / "stock_state.json")
+    cfg = _cfg("a", cooldown_minutes=5, state_file=state_file)
+    await _run_main(cfg, {"a": [IN, OUT]}, [1000, 1010], rounds=2)
+
+    # Restocked while the notifier was down: alert straight away.
+    alerts, _ = await _run_main(cfg, {"a": [IN]}, [1050], rounds=1)
+    assert alerts.await_count == 1
 
 
 async def test_main_alerts_on_change_cooldown_and_restock():
@@ -348,6 +383,20 @@ def test_validate_config_rejects_boolean_numbers(key):
     products = [{"name": "Example", "url": "https://example.com"}]
     with pytest.raises(ValueError, match=key):
         validate_config({key: True}, products)
+
+
+def test_removed_setting_is_warned_about_not_rejected(tmp_path, caplog):
+    config_file, env_file = _write_config(tmp_path, "check_delay_seconds: 0\n")
+    with caplog.at_level("WARNING"):
+        cfg = load_config(config_file, env_file)
+    validate_config(cfg, build_product_list(cfg))  # still a valid config
+    assert "check_delay_seconds" in caplog.text and "no longer has any effect" in caplog.text
+
+
+def test_validate_config_rejects_non_string_state_file():
+    products = [{"name": "Example", "url": "https://example.com"}]
+    with pytest.raises(ValueError, match="state_file"):
+        validate_config({"state_file": 5}, products)
 
 
 def test_validate_config_rejects_unknown_webhook_format():

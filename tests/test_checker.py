@@ -37,7 +37,6 @@ class TestCheckerInit:
         assert "Mozilla" in checker.user_agent
         assert checker.timeout == 10
         assert checker.attempt_timeout_seconds == 45
-        assert checker.browser_concurrency == 2
 
     def test_custom_values(self):
         checker = Checker(user_agent="TestAgent/2", timeout=30, attempt_timeout_seconds=12)

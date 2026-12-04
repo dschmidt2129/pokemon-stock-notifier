@@ -82,7 +82,10 @@ what to fix.
 | `webhook_url` | `""` | Leave empty and set `WEBHOOK_URL` in `.env` instead, to keep it private. See [Webhook notifications](#webhook-notifications). |
 | `webhook_format` | `discord` | Payload format for `webhook_url`: `discord`, `slack`, or `json` (generic). |
 | `user_agent` | `""` | User-Agent for the browser and for the fallback HTTP request. Empty uses a built-in desktop Chrome User-Agent. |
-| `check_delay_seconds` | `5` | Accepted for compatibility but currently has **no effect**. |
+| `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. |
+
+`check_delay_seconds`, from older versions, never had any effect and has been removed; if
+it's still in your `config.yml`, a warning at startup says it can be deleted.
 
 Old-style configs without a `products` list still work: every top-level key ending in `_url`
 (for example `walmart_pokemon151_bb_url`), except `webhook_url`, is treated as a product
@@ -100,8 +103,14 @@ Each check produces one of four results:
 - `blocked`: the retailer showed a bot-check / challenge page on every attempt.
 
 `unknown` and `blocked` do not change the remembered stock state, so they never cause an
-alert or suppress the next one. Stock state is kept in memory only; restarting the notifier
-forgets it, so anything in stock at startup is alerted again.
+alert or suppress the next one.
+
+Stock state survives restarts: after every round that changes it, each product's last known
+stock status and last alert time are saved to `state_file`. On restart, a product still in
+stock is only alerted again once its cooldown has passed, while one that restocked while the
+notifier was down is alerted straight away. Products added to `config.yml` start fresh;
+removed ones are dropped from the file. If the file is unreadable, the notifier logs a
+warning and starts fresh. Delete it to reset everything.
 
 ## Email notifications
 
@@ -184,7 +193,7 @@ and `pytest-cov` (`setup.cfg` turns on a coverage report for every run).
 ## Known limitations
 
 - **Walmart** URLs are not currently detected reliably because of how Walmart loads its
-  pages; `config.yml` keeps its Walmart entries for when that is fixed.
+  pages; their entries in `config.yml` are commented out until that is fixed.
 - Detection relies on heuristics: known add-to-cart button selectors and out-of-stock phrases
   in `checker.py`. Retailers change their pages, so these may need updating; the checker logs
   the button attributes it finds when no known selector matches.
