@@ -21,8 +21,13 @@ from config import (
 )
 from state import load_state, save_state
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+
+
+def configure_logging(level=logging.INFO):
+    """Set up console logging. Called by the entry point only, so importing this module
+    (e.g. from tests or another script) never changes the importer's logging setup."""
+    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(message)s")
 
 
 class _KeepUnknownPlaceholders(dict):
@@ -241,8 +246,8 @@ async def main():
     # Size the round cap from the worst case: every product exhausting all retries
     # (each attempt is already hard-capped by checker_attempt_timeout), run in
     # batches of max_concurrent, plus a little slack for context setup/teardown.
-    max_retries = 3
-    retry_delay = 3
+    max_retries = cfg.get("checker_max_attempts", 3)
+    retry_delay = cfg.get("checker_retry_delay_seconds", 3)
     worst_case_per_check = max_retries * checker_attempt_timeout + (max_retries - 1) * retry_delay
     batches = math.ceil(len(products) / max_concurrent)
     per_round_timeout = batches * worst_case_per_check + 30
@@ -326,4 +331,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    configure_logging()
     asyncio.run(main())

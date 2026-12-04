@@ -73,15 +73,17 @@ what to fix.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `products` | (required) | List of products, each a mapping with `name` and `url`. |
+| `products` | (required) | List of products, each a mapping with `name` and `url`. Each `url` must be unique. |
 | `interval_seconds` | `30` | Seconds to wait between rounds. A round checks every product, so the real time between checks of one product is this plus the round's duration. Very low values make blocking by the retailer more likely. |
 | `stock_notification_cooldown_minutes` | `5` | While a product stays in stock, re-send the alert after this many minutes. `0` means alert only once, when the product changes to in stock. |
-| `checker_attempt_timeout_seconds` | `45` | Hard limit for one browser check of one product. Each product gets up to 3 attempts per round. |
+| `checker_attempt_timeout_seconds` | `45` | Hard limit for one browser check of one product. |
+| `checker_max_attempts` | `3` | Browser attempts per product per round before giving up (a crash, timeout or bot-check triggers another attempt). |
+| `checker_retry_delay_seconds` | `3` | Pause between those attempts. |
 | `browser_concurrency` | `2` | How many products are checked at the same time. Each one opens its own browser context and renderer processes, so raise it only after measuring memory use. |
 | `notify_desktop` | `true` | Show a desktop notification. If that fails (e.g. no desktop session), the alert is printed to the console instead. |
 | `webhook_url` | `""` | Leave empty and set `WEBHOOK_URL` in `.env` instead, to keep it private. See [Webhook notifications](#webhook-notifications). |
 | `webhook_format` | `discord` | Payload format for `webhook_url`: `discord`, `slack`, or `json` (generic). |
-| `user_agent` | `""` | User-Agent for the browser and for the fallback HTTP request. Empty uses a built-in desktop Chrome User-Agent. |
+| `user_agent` | `""` | User-Agent for the browser. Empty uses a built-in desktop Chrome User-Agent. |
 | `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. |
 
 `config.yml`, `.env` and a relative `state_file` are always looked up in the project folder

@@ -468,6 +468,51 @@ def test_removed_setting_is_warned_about_not_rejected(tmp_path, caplog):
     assert "check_delay_seconds" in caplog.text and "no longer has any effect" in caplog.text
 
 
+def test_validate_config_rejects_duplicate_product_urls():
+    products = [{"name": "A", "url": "https://t.com/x"}, {"name": "B", "url": "https://t.com/x"}]
+    with pytest.raises(ValueError, match="'A' and 'B' have the same url"):
+        validate_config({}, products)
+
+
+@pytest.mark.parametrize(
+    "cfg, message",
+    [
+        ({"checker_max_attempts": 0}, "checker_max_attempts must be a positive integer"),
+        ({"checker_max_attempts": True}, "checker_max_attempts must be a positive integer"),
+        ({"checker_retry_delay_seconds": -1}, "checker_retry_delay_seconds must be a non-negative"),
+    ],
+)
+def test_validate_config_rejects_bad_retry_settings(cfg, message):
+    products = [{"name": "Example", "url": "https://example.com"}]
+    with pytest.raises(ValueError, match=message):
+        validate_config(cfg, products)
+
+
+def test_dotenv_is_read_once_per_load(tmp_path):
+    import config
+
+    config_file, env_file = _write_config(tmp_path, env_text="WEBHOOK_URL=https://h/x\nSMTP_SERVER=s\n")
+    with patch("config.load_dotenv", wraps=config.load_dotenv) as reader:
+        cfg = load_config(config_file, env_file)
+    assert reader.call_count == 1
+    assert cfg["webhook_url"] == "https://h/x" and cfg["email"]["smtp_server"] == "s"
+
+
+def test_importing_notifier_does_not_configure_logging():
+    import importlib
+
+    with patch("logging.basicConfig") as basic_config:
+        importlib.reload(notifier)
+    basic_config.assert_not_called()
+
+
+async def test_main_passes_configured_retry_settings_to_checker():
+    cfg = {**_cfg("a"), "checker_max_attempts": 5, "checker_retry_delay_seconds": 1}
+    _, checker = await _run_main(cfg, {"a": [OUT]}, [0], rounds=1)
+    kwargs = checker.check.await_args.kwargs
+    assert kwargs["max_retries"] == 5 and kwargs["retry_delay"] == 1
+
+
 def test_validate_config_rejects_non_string_state_file():
     products = [{"name": "Example", "url": "https://example.com"}]
     with pytest.raises(ValueError, match="state_file"):

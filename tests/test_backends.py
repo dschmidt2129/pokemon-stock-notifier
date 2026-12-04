@@ -145,6 +145,22 @@ def test_redact_secrets_masks_slack_webhook():
     assert "XXXXSECRET" not in redact_secrets(text)
 
 
+def test_desktop_failure_logs_traceback_only_once(monkeypatch, caplog, capsys):
+    import backends
+
+    monkeypatch.setitem(backends._desktop_failure_state, "logged", False)
+    broken = MagicMock()
+    broken.notify.side_effect = RuntimeError("no desktop session")
+    with patch.dict("sys.modules", {"plyer": MagicMock(notification=broken)}), caplog.at_level("WARNING"):
+        for _ in range(3):
+            notify_desktop("ETB In Stock", "details")
+
+    with_traceback = [r for r in caplog.records if r.exc_info]
+    assert len(with_traceback) == 1
+    assert len(caplog.records) == 3  # still one log line per failure
+    assert capsys.readouterr().out.count("NOTIFICATION: ETB In Stock") == 3  # console fallback each time
+
+
 def test_notify_desktop_truncates_to_windows_limits():
     fake_notification = MagicMock()
     with patch.dict("sys.modules", {"plyer": MagicMock(notification=fake_notification)}):

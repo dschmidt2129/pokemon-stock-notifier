@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import urlparse
 
-import requests
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 from playwright_stealth import Stealth
@@ -97,6 +96,15 @@ logger = logging.getLogger(__name__)
 stealth = Stealth()
 
 
+_SNIPPET_LENGTH = 200
+
+
+def _snippet(text, length=_SNIPPET_LENGTH):
+    """First ``length`` characters of ``text`` with whitespace collapsed, for log details."""
+    collapsed = " ".join(str(text or "").split())
+    return collapsed if len(collapsed) <= length else collapsed[: length - 1] + "…"
+
+
 def _host_matches(hostname, domain):
     return hostname == domain or hostname.endswith("." + domain)
 
@@ -125,11 +133,10 @@ class Checker:
     of launching/closing a whole browser process per product per round.
     """
 
-    def __init__(self, user_agent=None, timeout=10, attempt_timeout_seconds=45):
+    def __init__(self, user_agent=None, attempt_timeout_seconds=45):
         # How many checks run at once is limited by the caller (see notifier.py's
         # browser_concurrency semaphore), not by the Checker.
         self.user_agent = user_agent or _DEFAULT_USER_AGENT
-        self.timeout = timeout
         self.attempt_timeout_seconds = attempt_timeout_seconds
         self._playwright = None
         self._browser = None
@@ -398,12 +405,6 @@ class Checker:
             return _WALMART_CART_BUTTON_SELECTORS
         return _CART_BUTTON_SELECTORS
 
-    def fetch(self, url):
-        headers = {"User-Agent": self.user_agent}
-        resp = requests.get(url, headers=headers, timeout=self.timeout)
-        resp.raise_for_status()
-        return resp.text
-
     async def get_target_cart_button(self, url):
         """Run one browser check on the shared browser, retiring it if it hangs or crashes."""
         browser = await self._acquire_browser()
@@ -441,7 +442,7 @@ class Checker:
 
             page = await context.new_page()
             await stealth.apply_stealth_async(page)
-            print(f"Navigating to: {url}")
+            logger.info("Navigating to: %s", url)
             # Explicit 30-second navigation timeout so a stalled connection cannot
             # block the task indefinitely.
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -462,7 +463,7 @@ class Checker:
                 await page.wait_for_selector(cart_selector_combined, timeout=10000)
                 logger.info("Add to cart button selector found on the page.")
             except PlaywrightError:
-                print("Timeout waiting for the add to cart button element.")
+                logger.info("Timed out waiting for the add-to-cart button to appear")
 
             # Target shows a bot-detection challenge ("Loading screen / Almost there...")
             # inside a floating UI portal overlay before revealing the real page state.
@@ -523,8 +524,13 @@ class Checker:
                 # remaining stock signal. Report it so the caller can classify the
                 # product as out of stock rather than unknown.
                 page_stock_term = await self._get_page_out_of_stock_term(page, page_text)
-                if page_stock_term:
-                    btn_info = {"found": False, "page_stock_term": page_stock_term}
+                # Include a short excerpt of the text the browser already read, for the
+                # "unknown" result's details (no separate HTTP request needed).
+                btn_info = {
+                    "found": False,
+                    "page_stock_term": page_stock_term,
+                    "page_snippet": _snippet(page_text),
+                }
                 # Dump all button data-test attributes to help diagnose selector changes
                 try:
                     all_dt = await page.evaluate(
@@ -683,11 +689,17 @@ class Checker:
                     )
 
         if add_button is not None and add_button.get("found") is False:
-            term = add_button.get("page_stock_term") or "out of stock"
-            logger.info("No add-to-cart control and page says %r: out of stock", term)
+            term = add_button.get("page_stock_term")
+            if term:
+                logger.info("No add-to-cart control and page says %r: out of stock", term)
+                return StockResult(
+                    StockStatus.OUT_OF_STOCK,
+                    f"No add-to-cart button found and the page says: {term}",
+                )
+            logger.info("No add-to-cart button and no clear out-of-stock message")
             return StockResult(
-                StockStatus.OUT_OF_STOCK,
-                f"No add-to-cart button found and the page says: {term}",
+                StockStatus.UNKNOWN,
+                f"No clear stock indicators. Page text: {add_button.get('page_snippet') or '(empty)'}",
             )
 
         if add_button is not None:
@@ -734,10 +746,6 @@ class Checker:
             )
 
         logger.info("No add-to-cart button found")
-        try:
-            # requests is blocking; run it in a worker thread so it doesn't stall
-            # the other concurrent checks on the event loop.
-            snippet = (await asyncio.to_thread(self.fetch, url))[:200]
-        except requests.RequestException:
-            snippet = ""
-        return StockResult(StockStatus.UNKNOWN, f"No clear stock indicators. Snippet: {snippet}")
+        return StockResult(
+            StockStatus.UNKNOWN, "No clear stock indicators (the page could not be read)"
+        )

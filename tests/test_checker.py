@@ -2,8 +2,6 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-import requests
-
 from checker import Checker, PlaywrightError, StockStatus, _should_block_request
 
 URL = "https://www.target.com/p/some-product/-/A-12345"
@@ -35,13 +33,11 @@ class TestCheckerInit:
     def test_defaults(self):
         checker = Checker()
         assert "Mozilla" in checker.user_agent
-        assert checker.timeout == 10
         assert checker.attempt_timeout_seconds == 45
 
     def test_custom_values(self):
-        checker = Checker(user_agent="TestAgent/2", timeout=30, attempt_timeout_seconds=12)
+        checker = Checker(user_agent="TestAgent/2", attempt_timeout_seconds=12)
         assert checker.user_agent == "TestAgent/2"
-        assert checker.timeout == 30
         assert checker.attempt_timeout_seconds == 12
 
 
@@ -234,8 +230,18 @@ class TestPageCheckFlow:
         page = _fake_page([], page_texts=["Loading...", "Sorry, this item is sold out"])
         page.wait_for_selector = AsyncMock(side_effect=PlaywrightError("Timeout 10000ms exceeded"))
         (btn_info, click_ok), _ = await _run_page_check(page)
-        assert btn_info == {"found": False, "page_stock_term": "sold out"}
+        assert btn_info["found"] is False
+        assert btn_info["page_stock_term"] == "sold out"
         assert click_ok is False
+
+    async def test_no_button_and_no_stock_text_reports_page_excerpt(self):
+        page = _fake_page([], page_texts=["Loading...", "Product   details\n\nPrice $49.99"])
+        page.wait_for_selector = AsyncMock(side_effect=PlaywrightError("Timeout 10000ms exceeded"))
+        with patch("checker.requests", create=True) as http:
+            (btn_info, _), _ = await _run_page_check(page)
+        assert btn_info["page_stock_term"] is None
+        assert btn_info["page_snippet"] == "Product details Price $49.99"  # whitespace collapsed
+        http.get.assert_not_called()  # no separate HTTP request any more
 
     async def test_context_closed_even_when_navigation_fails(self):
         page = _fake_page()
@@ -292,26 +298,6 @@ class TestRequestBlocking:
         assert _should_block_request(self._request("https://www.target.com/a.png", "image")) is True
 
 
-class TestFetch:
-    def test_returns_text_on_success(self):
-        with patch("checker.requests.get") as mock_get:
-            mock_get.return_value.text = "<html>ok</html>"
-            result = Checker().fetch(URL)
-        assert result == "<html>ok</html>"
-
-    def test_raises_on_http_error(self):
-        with patch("checker.requests.get") as mock_get:
-            mock_get.return_value.raise_for_status.side_effect = requests.HTTPError("404")
-            with pytest.raises(requests.HTTPError):
-                Checker().fetch(URL)
-
-    def test_custom_user_agent_sent(self):
-        with patch("checker.requests.get") as mock_get:
-            mock_get.return_value.text = ""
-            Checker(user_agent="TestAgent/2").fetch(URL)
-        assert mock_get.call_args.kwargs["headers"]["User-Agent"] == "TestAgent/2"
-
-
 class TestIsInStock:
     def _checker(self, result):
         checker = Checker()
@@ -334,7 +320,6 @@ class TestIsInStock:
     )
     async def test_non_buy_states(self, result, expected):
         checker = self._checker(result)
-        checker.fetch = MagicMock(return_value="page content")
         in_stock, details = await checker.is_in_stock(URL)
         assert in_stock is False
         assert expected in details
@@ -373,7 +358,6 @@ class TestCheck:
     async def _check(self, *results, **kwargs):
         checker = Checker()
         checker._get_target_cart_button_with_timeout = AsyncMock(side_effect=list(results))
-        checker.fetch = MagicMock(return_value="page content")
         with patch("checker.asyncio.sleep", new_callable=AsyncMock):
             return await checker.check(URL, **kwargs)
 
@@ -402,12 +386,16 @@ class TestCheck:
         result = await self._check(({"found": False, "page_stock_term": "sold out"}, False))
         assert result.status is StockStatus.OUT_OF_STOCK
 
-    async def test_no_button_is_unknown_even_if_snippet_mentions_stock(self):
-        checker = Checker()
-        checker._get_target_cart_button_with_timeout = AsyncMock(return_value=(None, False))
-        checker.fetch = MagicMock(return_value="<html>blocked out of stock</html>")
-        result = await checker.check(URL)
+    async def test_no_button_without_stock_phrase_is_unknown_with_page_excerpt(self):
+        info = {"found": False, "page_stock_term": None, "page_snippet": "Product details blocked"}
+        result = await self._check((info, False))
+        assert result.status is StockStatus.UNKNOWN  # the word "blocked" in the text doesn't matter
+        assert "Page text: Product details blocked" in result.details
+
+    async def test_unreadable_page_is_unknown(self):
+        result = await self._check((None, False))
         assert result.status is StockStatus.UNKNOWN
+        assert "could not be read" in result.details
 
     async def test_exhausted_errors_are_unknown_even_if_message_says_blocked(self):
         result = await self._check(

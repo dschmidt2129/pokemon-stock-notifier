@@ -1,6 +1,7 @@
 import logging
 import re
 import smtplib
+import threading
 import time
 from email.message import EmailMessage
 from urllib.parse import urlparse
@@ -24,6 +25,11 @@ def _truncate(text, limit):
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+# Desktop notifications run on worker threads, so guard the "already logged" flag.
+_desktop_failure_lock = threading.Lock()
+_desktop_failure_state = {"logged": False}
+
+
 def notify_desktop(title, message):
     try:
         from plyer import notification
@@ -33,8 +39,20 @@ def notify_desktop(title, message):
             message=_truncate(message, _DESKTOP_MESSAGE_MAX),
             timeout=10,
         )
-    except Exception:
-        logger.exception("Desktop notification failed, falling back to console")
+    except Exception as exc:  # noqa: BLE001 - any plyer/OS failure falls back to console
+        # Log the full traceback only the first time; after that, one line per failure,
+        # so a machine without desktop notifications doesn't fill the log.
+        with _desktop_failure_lock:
+            first_failure = not _desktop_failure_state["logged"]
+            _desktop_failure_state["logged"] = True
+        if first_failure:
+            logger.exception(
+                "Desktop notification failed, falling back to console (further "
+                "failures are logged without the traceback)"
+            )
+        else:
+            logger.warning("Desktop notification failed (%s: %s)", type(exc).__name__, exc)
+        # Intentional console output: this *is* the notification when the desktop one fails.
         print(f"NOTIFICATION: {title} - {message}")
 
 

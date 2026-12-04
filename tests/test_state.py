@@ -69,6 +69,27 @@ def test_future_alert_time_is_clamped_to_now(tmp_path):
     assert last_alert[URLS[0]] == 1000.0
 
 
+def test_repeated_save_failures_warn_once_then_report_recovery(tmp_path, caplog):
+    target_dir = tmp_path / "later"
+    path = str(target_dir / "state.json")  # parent missing: saves fail until it exists
+    with caplog.at_level("DEBUG", logger="state"):
+        for _ in range(3):
+            assert save_state(path, {URLS[0]: True}, {URLS[0]: 1.0}) is False
+        target_dir.mkdir()
+        assert save_state(path, {URLS[0]: True}, {URLS[0]: 1.0}) is True
+
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1  # not one per round
+    assert any("saved to" in r.getMessage() and "again" in r.getMessage() for r in caplog.records)
+
+
+def test_failed_save_leaves_no_temp_file(tmp_path):
+    path = tmp_path / "state.json"
+    path.mkdir()  # a directory where the file should be: the final rename fails
+    assert save_state(str(path), {URLS[0]: True}, {URLS[0]: 1.0}) is False
+    assert not (tmp_path / "state.json.tmp").exists()
+
+
 def test_save_failure_is_reported_not_raised(tmp_path, caplog):
     path = tmp_path / "missing-dir" / "state.json"  # parent doesn't exist
     with caplog.at_level("WARNING"):

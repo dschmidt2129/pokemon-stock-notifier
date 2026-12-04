@@ -55,7 +55,7 @@ def parse_dotenv_line(line):
     line = line.strip()
     if not line or line.startswith("#"):
         return None
-    if line.startswith("export ") or line.startswith("export\t"):
+    if line.startswith(("export ", "export\t")):
         line = line[len("export"):].lstrip()
     if "=" not in line:
         return None
@@ -92,13 +92,19 @@ def load_dotenv(path=".env"):
     return env
 
 
-def load_email_env_config(path=".env"):
-    env = load_dotenv(path)
-    # Real environment variables take precedence over .env, matching the usual
-    # dotenv convention, so a value can be overridden from the shell.
-    for key in EMAIL_ENV_KEYS:
+def _env_with_overrides(path, keys, dotenv=None):
+    """The .env values (read from ``path`` unless ``dotenv`` is given), with any of
+    ``keys`` set in the real environment taking precedence, matching the usual dotenv
+    convention so a value can be overridden from the shell."""
+    env = dict(load_dotenv(path) if dotenv is None else dotenv)
+    for key in keys:
         if key in os.environ:
             env[key] = os.environ[key]
+    return env
+
+
+def load_email_env_config(path=".env", dotenv=None):
+    env = _env_with_overrides(path, EMAIL_ENV_KEYS, dotenv)
 
     if not env:
         return {}
@@ -121,16 +127,13 @@ def load_email_env_config(path=".env"):
     return {}
 
 
-def load_webhook_env_config(path=".env"):
+def load_webhook_env_config(path=".env", dotenv=None):
     """Return webhook settings from .env / the environment (environment wins).
 
     The webhook URL works like a password (anyone holding it can post to the channel),
     so it belongs in the git-ignored .env file rather than in config.yml.
     """
-    env = load_dotenv(path)
-    for key in WEBHOOK_ENV_KEYS:
-        if key in os.environ:
-            env[key] = os.environ[key]
+    env = _env_with_overrides(path, WEBHOOK_ENV_KEYS, dotenv)
 
     webhook_cfg = {}
     if env.get("WEBHOOK_URL"):
@@ -166,10 +169,11 @@ def load_config(path="config.yml", env_path=".env"):
             "the .env file to keep it private",
             path,
         )
-    # .env / environment values take precedence over config.yml.
-    cfg.update(load_webhook_env_config(env_path))
+    # Read .env once and share it. .env / environment values take precedence over config.yml.
+    dotenv = load_dotenv(env_path)
+    cfg.update(load_webhook_env_config(env_path, dotenv))
 
-    email_env = load_email_env_config(env_path)
+    email_env = load_email_env_config(env_path, dotenv)
     if email_env:
         # `email:` with no value in YAML yields None; treat it as an empty mapping.
         # A non-mapping value is left for validate_config to report.
@@ -227,13 +231,32 @@ def validate_config(cfg, products):
     if not products:
         raise ValueError("No products configured in config.yml")
 
+    seen_urls = {}
     for product in products:
         if not product.get("url"):
             raise ValueError(f"Product entry missing 'url': {product}")
+        # Stock state is tracked per URL, so two entries with the same URL would
+        # silently share it (one alert for both). Make the mistake visible instead.
+        url = product["url"]
+        if url in seen_urls:
+            raise ValueError(
+                f"Products {seen_urls[url]!r} and {product.get('name')!r} have the same url; "
+                "each product needs a unique url"
+            )
+        seen_urls[url] = product.get("name")
 
-    if cfg.get("interval_seconds") is not None:
-        if not _is_int(cfg["interval_seconds"]) or cfg["interval_seconds"] <= 0:
-            raise ValueError("interval_seconds must be a positive integer")
+    max_attempts = cfg.get("checker_max_attempts")
+    if max_attempts is not None and (not _is_int(max_attempts) or max_attempts <= 0):
+        raise ValueError("checker_max_attempts must be a positive integer")
+
+    if cfg.get("checker_retry_delay_seconds") is not None:
+        delay = cfg["checker_retry_delay_seconds"]
+        if not _is_int(delay) or delay < 0:
+            raise ValueError("checker_retry_delay_seconds must be a non-negative integer")
+
+    interval = cfg.get("interval_seconds")
+    if interval is not None and (not _is_int(interval) or interval <= 0):
+        raise ValueError("interval_seconds must be a positive integer")
 
     if cfg.get("stock_notification_cooldown_minutes") is not None:
         cooldown = cfg["stock_notification_cooldown_minutes"]
@@ -254,7 +277,7 @@ def validate_config(cfg, products):
 
     state_file = cfg.get("state_file")
     if state_file is not None and not isinstance(state_file, str):
-        raise ValueError(  # noqa: TRY004 - config validation exposes ValueError consistently
+        raise ValueError(
             "state_file must be a file path (or \"\" to disable saving stock state)"
         )
 

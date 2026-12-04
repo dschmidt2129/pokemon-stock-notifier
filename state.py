@@ -82,6 +82,33 @@ def save_state(path, in_stock, last_alert_time):
         temp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         os.replace(temp_path, state_path)
     except OSError as exc:
-        logger.warning("Could not save stock state to %s: %s", path, exc)
+        # The caller retries every round until a save succeeds, so warn only on the
+        # first failure; repeats go to DEBUG instead of filling the log.
+        if path not in _failing_paths:
+            _failing_paths.add(path)
+            logger.warning(
+                "Could not save stock state to %s: %s (will keep retrying; further "
+                "failures are logged at DEBUG level)",
+                path,
+                exc,
+            )
+        else:
+            logger.debug("Still could not save stock state to %s: %s", path, exc)
+        _remove_quietly(temp_path)
         return False
+    if path in _failing_paths:
+        _failing_paths.discard(path)
+        logger.info("Stock state saved to %s again", path)
     return True
+
+
+# State-file paths whose last save failed (to warn once, and report recovery).
+_failing_paths = set()
+
+
+def _remove_quietly(path):
+    """Delete a leftover temp file; ignore errors (it may not exist or still be locked)."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
