@@ -51,7 +51,10 @@ def notify_email(email_cfg, title, message, body=""):
         # Use the provided body template if available, otherwise fall back to message
         email_message.set_content(body or message)
 
-        if use_ssl or smtp_port == 465:
+        # Port 465 is implicit TLS. Decide once, so STARTTLS is never attempted on a
+        # connection that is already encrypted.
+        use_ssl = bool(use_ssl) or smtp_port == 465
+        if use_ssl:
             smtp = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=10)
         else:
             smtp = smtplib.SMTP(smtp_server, smtp_port, timeout=10)

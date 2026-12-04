@@ -1,6 +1,25 @@
 import pytest
 
 from config import build_product_list, load_config, validate_config
+from notifier import render_email_body
+
+
+def test_render_email_body_fills_known_placeholders():
+    body = render_email_body("{product_name} is back: {url}", "ETB", "https://x.example")
+    assert body == "ETB is back: https://x.example"
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["Hi {name}, {product_name}", "Stray { brace", "{0} positional", "{product_name.upper}"],
+)
+def test_render_email_body_never_raises(template):
+    body = render_email_body(template, "ETB", "https://x.example")
+    assert isinstance(body, str)
+
+
+def test_render_email_body_keeps_unknown_placeholder():
+    assert render_email_body("{title}: {product_name}", "ETB", "u") == "{title}: ETB"
 
 
 def test_build_product_list_from_products():

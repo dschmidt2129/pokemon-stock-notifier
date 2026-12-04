@@ -59,8 +59,13 @@ class TestButtonSignals:
     def test_out_of_stock_button_metadata(self):
         checker = Checker()
         assert checker._button_indicates_out_of_stock(_button(aria_label="Sold out online")) is True
-        assert checker._button_indicates_out_of_stock(_button(page_stock_term="out of stock")) is True
         assert checker._button_indicates_out_of_stock(_button(text="Ship it")) is False
+
+    def test_page_text_does_not_mark_buy_button_out_of_stock(self):
+        # "Pickup unavailable" / "see similar" elsewhere on the page must not override
+        # a working add-to-cart button.
+        button = _button(page_stock_term="unavailable")
+        assert Checker()._button_indicates_out_of_stock(button) is False
 
     async def test_handle_indicates_out_of_stock(self):
         checker = Checker()
@@ -210,17 +215,50 @@ class TestIsInStock:
 
 
 class TestCheck:
-    async def test_maps_in_stock_to_result(self):
+    async def _check(self, *results, **kwargs):
         checker = Checker()
-        checker.is_in_stock = AsyncMock(return_value=(True, "available"))
-        result = await checker.check(URL)
+        checker._get_target_cart_button_with_timeout = AsyncMock(side_effect=list(results))
+        checker.fetch = MagicMock(return_value="page content")
+        with patch("checker.asyncio.sleep", new_callable=AsyncMock):
+            return await checker.check(URL, **kwargs)
+
+    async def test_click_success_is_in_stock(self):
+        result = await self._check((_button(), True))
         assert result.status is StockStatus.IN_STOCK
 
-    async def test_maps_bot_check_to_blocked(self):
-        checker = Checker()
-        checker.is_in_stock = AsyncMock(return_value=(False, "Bot-check overlay blocked all attempts"))
-        result = await checker.check(URL)
+    async def test_all_bot_checks_is_blocked(self):
+        result = await self._check((None, None), (None, None), (None, None))
         assert result.status is StockStatus.BLOCKED
+
+    async def test_disabled_button_is_out_of_stock(self):
+        result = await self._check((_button(), False))
+        assert result.status is StockStatus.OUT_OF_STOCK
+
+    async def test_out_of_stock_button_text_is_out_of_stock(self):
+        result = await self._check((_button(text="Sold out"), False))
+        assert result.status is StockStatus.OUT_OF_STOCK
+
+    async def test_inconclusive_click_is_unknown(self):
+        button = {**_button(), "click_inconclusive": True}
+        result = await self._check((button, False))
+        assert result.status is StockStatus.UNKNOWN
+
+    async def test_no_button_with_page_phrase_is_out_of_stock(self):
+        result = await self._check(({"found": False, "page_stock_term": "sold out"}, False))
+        assert result.status is StockStatus.OUT_OF_STOCK
+
+    async def test_no_button_is_unknown_even_if_snippet_mentions_stock(self):
+        checker = Checker()
+        checker._get_target_cart_button_with_timeout = AsyncMock(return_value=(None, False))
+        checker.fetch = MagicMock(return_value="<html>blocked out of stock</html>")
+        result = await checker.check(URL)
+        assert result.status is StockStatus.UNKNOWN
+
+    async def test_exhausted_errors_are_unknown_even_if_message_says_blocked(self):
+        result = await self._check(
+            RuntimeError("request blocked"), RuntimeError("request blocked"), max_retries=2
+        )
+        assert result.status is StockStatus.UNKNOWN
 
 
 class TestBrowserRecovery:
@@ -233,6 +271,35 @@ class TestBrowserRecovery:
             await checker._get_target_cart_button_with_timeout(URL, 1)
 
         checker._reset_browser.assert_awaited_once()
+
+    async def test_timeout_defers_reset_while_other_checks_run(self):
+        checker = Checker()
+        checker.get_target_cart_button = AsyncMock(side_effect=asyncio.TimeoutError)
+        checker._reset_browser = AsyncMock()
+        checker._active_checks = 1  # a sibling check is still using the browser
+
+        with pytest.raises(TimeoutError):
+            await checker._get_target_cart_button_with_timeout(URL, 1)
+
+        checker._reset_browser.assert_not_awaited()
+        assert checker._restart_pending is True
+
+        # When the sibling finishes, the deferred restart runs.
+        checker._active_checks = 0
+        await checker._maybe_run_pending_restart()
+        checker._reset_browser.assert_awaited_once()
+        assert checker._restart_pending is False
+
+    async def test_finished_check_triggers_pending_restart(self):
+        checker = Checker()
+        checker._run_cart_button_check = AsyncMock(return_value=(_button(), True))
+        checker._reset_browser = AsyncMock()
+        checker._restart_pending = True
+
+        await checker.get_target_cart_button(URL)
+
+        checker._reset_browser.assert_awaited_once()
+        assert checker._active_checks == 0
 
     async def test_aclose_resets_shared_browser(self):
         checker = Checker()

@@ -11,6 +11,30 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 
+class _KeepUnknownPlaceholders(dict):
+    """format_map mapping that leaves unknown {placeholders} in the text as-is."""
+
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
+def render_email_body(template, product_name, url):
+    """Fill {product_name} and {url} in the EMAIL_BODY template.
+
+    Unknown placeholders are left untouched, and a malformed template (stray braces,
+    positional fields, attribute access) is sent as-is instead of raising.
+    """
+    if not template:
+        return ""
+    try:
+        return template.format_map(
+            _KeepUnknownPlaceholders(product_name=product_name, url=url)
+        )
+    except (ValueError, IndexError, AttributeError, KeyError, TypeError) as exc:
+        logger.warning("EMAIL_BODY template could not be formatted (%s); sending it unformatted", exc)
+        return template
+
+
 async def main():
     cfg = load_config()
     products = build_product_list(cfg)
@@ -115,19 +139,20 @@ async def main():
                         title = f"{name} In Stock"
                         message = f"{result.details} -- {url}"
                         logger.info("In stock! %s", title)
-                        if desktop:
-                            await asyncio.to_thread(notify_desktop, title, message)
-                        if webhook:
-                            await asyncio.to_thread(
-                                notify_webhook,
-                                webhook,
-                                {"title": title, "message": message, "url": url, "product": name},
-                            )
-                        if email_enabled:
-                            body = email_cfg.get("body", "")
-                            if body:
-                                body = body.format(product_name=name, url=url)
-                            await asyncio.to_thread(notify_email, email_cfg, title, message, body)
+                        try:
+                            if desktop:
+                                await asyncio.to_thread(notify_desktop, title, message)
+                            if webhook:
+                                await asyncio.to_thread(
+                                    notify_webhook,
+                                    webhook,
+                                    {"title": title, "message": message, "url": url, "product": name},
+                                )
+                            if email_enabled:
+                                body = render_email_body(email_cfg.get("body", ""), name, url)
+                                await asyncio.to_thread(notify_email, email_cfg, title, message, body)
+                        except Exception:  # noqa: BLE001 - one failed alert must not stop the loop
+                            logger.exception("Sending notifications failed for %s", name)
                         last_notification_time[url] = now
 
                     if result.status in (StockStatus.IN_STOCK, StockStatus.OUT_OF_STOCK):

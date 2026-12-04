@@ -53,3 +53,24 @@ def test_notify_email_uses_ssl_when_requested():
 
     ssl_cls.assert_called_once_with("smtp.example.com", 465, timeout=10)
     mock_smtp.send_message.assert_called_once()
+
+
+def test_notify_email_port_465_with_default_tls_skips_starttls():
+    # Defaults (use_tls=True, use_ssl unset) on port 465 must not STARTTLS an SSL socket.
+    cfg = {
+        "smtp_server": "smtp.example.com",
+        "smtp_port": "465",
+        "from": "sender@example.com",
+        "to": "recipient@example.com",
+    }
+
+    mock_smtp = MagicMock()
+    mock_context = MagicMock(__enter__=MagicMock(return_value=mock_smtp), __exit__=MagicMock(return_value=None))
+
+    with patch("backends.smtplib.SMTP_SSL", return_value=mock_context) as ssl_cls, patch("backends.smtplib.SMTP") as smtp_cls:
+        notify_email(cfg, "Stock Alert", "Item is in stock")
+
+    ssl_cls.assert_called_once_with("smtp.example.com", 465, timeout=10)
+    smtp_cls.assert_not_called()
+    mock_smtp.starttls.assert_not_called()
+    mock_smtp.send_message.assert_called_once()

@@ -53,6 +53,13 @@ _OUT_OF_STOCK_TERMS = [
     "currently out of stock",
     "unavailable",
 ]
+# Page-level phrases strong enough to call an item out of stock, used *only* when no
+# add-to-cart control exists at all. Deliberately narrower than _OUT_OF_STOCK_TERMS.
+_PAGE_OUT_OF_STOCK_TERMS = [
+    "currently out of stock",
+    "out of stock",
+    "sold out",
+]
 _BOT_CHECK_TERMS = [
     "robot or human",
     "verify you are human",
@@ -131,6 +138,10 @@ class Checker:
         self._playwright = None
         self._browser = None
         self._browser_lock = asyncio.Lock()
+        # Number of checks currently using the shared browser, and whether a restart
+        # (requested after a timeout) is waiting for them to finish.
+        self._active_checks = 0
+        self._restart_pending = False
 
     async def _ensure_browser(self):
         async with self._browser_lock:
@@ -204,13 +215,15 @@ class Checker:
         return None
 
     def _button_indicates_out_of_stock(self, button):
+        # Only the button's own text/attributes are considered. Page-wide text is far
+        # too noisy ("Pickup unavailable", "See similar items" carousels, etc.) and
+        # would mark purchasable items as out of stock.
         if not button:
             return False
         matched_term = self._find_out_of_stock_term(
             button.get("text"),
             button.get("aria_label") or button.get("aria-label"),
             button.get("data_test") or button.get("data-test"),
-            button.get("page_stock_term"),
         )
         return matched_term is not None
 
@@ -227,6 +240,11 @@ class Checker:
             return False
 
     async def _get_page_out_of_stock_term(self, page):
+        """Return a strong out-of-stock phrase from the page text, if any.
+
+        Only consulted when no add-to-cart control exists, so it uses the narrow
+        _PAGE_OUT_OF_STOCK_TERMS list rather than the button term list.
+        """
         try:
             page_text = await page.evaluate(
                 "() => document.body ? document.body.innerText : ''"
@@ -234,7 +252,8 @@ class Checker:
         except (AttributeError, PlaywrightError, RuntimeError):
             return None
 
-        matched_term = self._find_out_of_stock_term(page_text)
+        lowered = str(page_text or "").lower()
+        matched_term = next((term for term in _PAGE_OUT_OF_STOCK_TERMS if term in lowered), None)
         if matched_term:
             logger.info("Page text indicates out of stock: %s", matched_term)
         return matched_term
@@ -319,6 +338,22 @@ class Checker:
         return resp.text
 
     async def get_target_cart_button(self, url):
+        """Run one browser check, tracking it so a pending restart never kills it."""
+        self._active_checks += 1
+        try:
+            return await self._run_cart_button_check(url)
+        finally:
+            self._active_checks -= 1
+            await self._maybe_run_pending_restart()
+
+    async def _maybe_run_pending_restart(self):
+        """Restart the shared browser if one was requested and no check is using it."""
+        if self._restart_pending and self._active_checks == 0:
+            self._restart_pending = False
+            logger.info("Restarting the shared browser now that no checks are running")
+            await self._reset_browser()
+
+    async def _run_cart_button_check(self, url):
         browser = await self._ensure_browser()
         cart_selectors = self._selectors_for_url(url)
         cart_selector_combined = ", ".join(cart_selectors)
@@ -396,14 +431,19 @@ class Checker:
             except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as bot_e:
                 logger.info("Bot-check overlay evaluation error: %s", bot_e)
 
-            page_stock_term = await self._get_page_out_of_stock_term(page)
-
             # Resolve whichever known selector is present on the page.
             _, element_handle = await self._select_cart_button_handle(
                 page, cart_selectors
             )
+            click_inconclusive = False
 
             if not element_handle:
+                # With no cart control at all, a strong page-level phrase is the only
+                # remaining stock signal. Report it so the caller can classify the
+                # product as out of stock rather than unknown.
+                page_stock_term = await self._get_page_out_of_stock_term(page)
+                if page_stock_term:
+                    btn_info = {"found": False, "page_stock_term": page_stock_term}
                 # Dump all button data-test attributes to help diagnose selector changes
                 try:
                     all_dt = await page.evaluate(
@@ -450,7 +490,10 @@ class Checker:
                         logger.info("Floating UI portal(s) blocking button: %s", portal_info)
                         logger.info("Overlay persistently intercepts button after page load — treating button as unavailable")
                     else:
-                        logger.info("Click failed for a reason other than overlay interception; not using overlay fallback")
+                        # e.g. a click timeout or a detached element: this says nothing
+                        # about stock, so the result must not be reported as out of stock.
+                        click_inconclusive = True
+                        logger.info("Click failed for a reason other than overlay interception; result is inconclusive")
 
             logger.info("Button Click Check Result: %s", "Enabled" if click_ok else "Disabled or Not Found")
 
@@ -471,7 +514,7 @@ class Checker:
                         "class": ((await element_handle.get_attribute("class")) or ""),
                         "id": ((await element_handle.get_attribute("id")) or ""),
                         "data_test": ((await element_handle.get_attribute("data-test")) or ""),
-                        "page_stock_term": page_stock_term or "",
+                        "click_inconclusive": click_inconclusive,
                     }
                     logger.info("Button attributes extracted: data-test=%r", btn_info["data_test"])
                 except (AttributeError, PlaywrightError, RuntimeError) as attr_e:
@@ -495,13 +538,37 @@ class Checker:
                 self.get_target_cart_button(url), timeout=attempt_timeout_seconds
             )
         except asyncio.TimeoutError:
-            logger.warning("Stock check timed out; restarting the shared browser")
-            await self._reset_browser()
+            # The browser may be hung, so restart it, but never underneath other checks
+            # that are still using it: defer until the last active check finishes.
+            self._restart_pending = True
+            if self._active_checks == 0:
+                logger.warning("Stock check timed out; restarting the shared browser")
+            else:
+                logger.warning(
+                    "Stock check timed out; browser restart deferred until %d running check(s) finish",
+                    self._active_checks,
+                )
+            await self._maybe_run_pending_restart()
             raise TimeoutError(
                 f"get_target_cart_button exceeded {attempt_timeout_seconds}s for {url}"
             )
 
     async def is_in_stock(self, url, max_retries=3, retry_delay=3, attempt_timeout_seconds=None):
+        """Legacy API: return ``(in_stock, details)``."""
+        result = await self.check(
+            url,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            attempt_timeout_seconds=attempt_timeout_seconds,
+        )
+        return result.status is StockStatus.IN_STOCK, result.details
+
+    async def check(self, url, max_retries=3, retry_delay=3, attempt_timeout_seconds=None):
+        """Return a four-state StockResult for ``url``.
+
+        The status is decided directly from the check's outcome, never inferred from
+        the wording of the details message.
+        """
         # Retry on transient Playwright errors (e.g. "Target crashed", "Target page closed")
         # or a stalled attempt; each retry opens a fresh context on the shared browser.
         if attempt_timeout_seconds is None:
@@ -524,7 +591,9 @@ class Checker:
                         continue
                     else:
                         logger.error("All %d attempts blocked by bot-check for %s", max_retries, url)
-                        return False, "Bot-check overlay blocked all attempts"
+                        return StockResult(
+                            StockStatus.BLOCKED, "Bot-check overlay blocked all attempts"
+                        )
                 break
             except Exception as exc:  # noqa: BLE001 - retry all transient checker failures
                 logger.warning(
@@ -536,7 +605,18 @@ class Checker:
                     await asyncio.sleep(retry_delay)
                 else:
                     logger.error("All %d attempts failed for %s", max_retries, url)
-                    return False, f"Checker failed after {max_retries} attempts: {exc}"
+                    return StockResult(
+                        StockStatus.UNKNOWN,
+                        f"Checker failed after {max_retries} attempts: {exc}",
+                    )
+
+        if add_button is not None and add_button.get("found") is False:
+            term = add_button.get("page_stock_term") or "out of stock"
+            logger.info("No add-to-cart control and page says %r: out of stock", term)
+            return StockResult(
+                StockStatus.OUT_OF_STOCK,
+                f"No add-to-cart button found and the page says: {term}",
+            )
 
         if add_button is not None:
             logger.info("Add-to-cart button found, checking visibility and enabled state")
@@ -553,22 +633,33 @@ class Checker:
             )
             if self._button_indicates_out_of_stock(add_button):
                 logger.info("Add-to-cart button indicates out of stock or alternative: %r / %r", btn_text, aria_label)
-                stock_signal = btn_text or aria_label or add_button.get("page_stock_term") or "out of stock"
-                return False, f"Found button, but it indicates item is out of stock or alternative: {stock_signal}"
+                stock_signal = btn_text or aria_label or "out of stock"
+                return StockResult(
+                    StockStatus.OUT_OF_STOCK,
+                    f"Found button, but it indicates item is out of stock or alternative: {stock_signal}",
+                )
+            if not click_ok and add_button.get("click_inconclusive"):
+                logger.info("Add-to-cart click failed for a non-stock reason; result unknown")
+                return StockResult(
+                    StockStatus.UNKNOWN,
+                    "Found add-to-cart button, but the click test was inconclusive",
+                )
             if not click_ok:
                 logger.info("Add-to-cart button is disabled")
-                return False, "Found add-to-cart button, but it is disabled"
+                return StockResult(
+                    StockStatus.OUT_OF_STOCK, "Found add-to-cart button, but it is disabled"
+                )
             if not is_visible:
                 logger.info("Add-to-cart button is hidden")
-                return False, "Found add-to-cart button, but it is not visible"
+                return StockResult(
+                    StockStatus.OUT_OF_STOCK, "Found add-to-cart button, but it is not visible"
+                )
 
-            # If the Playwright click succeeded earlier, treat the button as enabled
-            if click_ok:
-                logger.info("Playwright click indicated the button is enabled: ITEM IS IN STOCK")
-                return True, f"Found enabled add-to-cart button (click succeeded): {btn_text or aria_label}"
-
-            logger.info("Add-to-cart button is enabled and visible: ITEM IS IN STOCK")
-            return True, f"Found enabled add-to-cart button: {btn_text or aria_label}"
+            logger.info("Playwright click indicated the button is enabled: ITEM IS IN STOCK")
+            return StockResult(
+                StockStatus.IN_STOCK,
+                f"Found enabled add-to-cart button (click succeeded): {btn_text or aria_label}",
+            )
 
         logger.info("No add-to-cart button found")
         try:
@@ -577,22 +668,4 @@ class Checker:
             snippet = (await asyncio.to_thread(self.fetch, url))[:200]
         except requests.RequestException:
             snippet = ""
-        return False, f"No clear stock indicators. Snippet: {snippet}"
-
-    async def check(self, url, max_retries=3, retry_delay=3, attempt_timeout_seconds=None):
-        """Return a four-state result while preserving the legacy is_in_stock API."""
-        in_stock, details = await self.is_in_stock(
-            url,
-            max_retries=max_retries,
-            retry_delay=retry_delay,
-            attempt_timeout_seconds=attempt_timeout_seconds,
-        )
-        if in_stock:
-            status = StockStatus.IN_STOCK
-        elif "bot-check" in details.lower() or "blocked" in details.lower():
-            status = StockStatus.BLOCKED
-        elif "out of stock" in details.lower() or "alternative" in details.lower():
-            status = StockStatus.OUT_OF_STOCK
-        else:
-            status = StockStatus.UNKNOWN
-        return StockResult(status=status, details=details)
+        return StockResult(StockStatus.UNKNOWN, f"No clear stock indicators. Snippet: {snippet}")
