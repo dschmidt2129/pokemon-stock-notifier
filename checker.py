@@ -82,6 +82,11 @@ _BLOCKED_DOMAINS = (
     "nr-data.net",
 )
 
+_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
 logger = logging.getLogger(__name__)
 stealth = Stealth()
 
@@ -117,10 +122,7 @@ class Checker:
         attempt_timeout_seconds=45,
         browser_concurrency=2,
     ):
-        self.user_agent = user_agent or (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/115.0 Safari/537.36"
-        )
+        self.user_agent = user_agent or _DEFAULT_USER_AGENT
         self.timeout = timeout
         self.load_wait = load_wait
         self.buffer_wait = buffer_wait
@@ -133,8 +135,9 @@ class Checker:
     async def _ensure_browser(self):
         async with self._browser_lock:
             if self._browser is None or not self._browser.is_connected():
-                if self._browser is not None:
-                    await self._browser.close()
+                # Tear down any stale browser *and* its Playwright driver so restarts
+                # don't leak a driver process each time.
+                await self._close_browser_and_playwright()
                 self._playwright = await async_playwright().start()
                 self._browser = await self._playwright.chromium.launch(
                     headless=True,
@@ -154,21 +157,32 @@ class Checker:
                 )
         return self._browser
 
-    async def _reset_browser(self):
-        """Discard a crashed browser so the next retry creates a clean instance."""
+    async def _close_browser_and_playwright(self):
+        """Close the current browser and stop its Playwright driver. Caller holds the lock."""
+        browser, self._browser = self._browser, None
+        playwright, self._playwright = self._playwright, None
+        if browser is not None:
+            try:
+                await browser.close()
+            except (PlaywrightError, RuntimeError, OSError) as exc:
+                logger.warning("Failed to close browser during reset: %s", exc)
+        if playwright is not None:
+            try:
+                await playwright.stop()
+            except (PlaywrightError, RuntimeError, OSError) as exc:
+                logger.debug("Failed to stop Playwright during reset: %s", exc)
+
+    async def _reset_browser(self, expected_browser=None):
+        """Discard a crashed browser so the next retry creates a clean instance.
+
+        When ``expected_browser`` is given, the reset only happens if that browser is
+        still the shared one. This stops a check from tearing down a browser that a
+        concurrent check has already replaced, and avoids repeated resets.
+        """
         async with self._browser_lock:
-            browser, self._browser = self._browser, None
-            playwright, self._playwright = self._playwright, None
-            if browser is not None:
-                try:
-                    await browser.close()
-                except (RuntimeError, OSError) as exc:
-                    logger.warning("Failed to close browser during reset: %s", exc)
-            if playwright is not None:
-                try:
-                    await playwright.stop()
-                except (RuntimeError, OSError):
-                    pass
+            if expected_browser is not None and self._browser is not expected_browser:
+                return
+            await self._close_browser_and_playwright()
 
     async def aclose(self):
         """Tear down the shared browser/Playwright instance. Call on process shutdown."""
@@ -311,7 +325,7 @@ class Checker:
         btn_info = None
         click_ok = False
         context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            user_agent=self.user_agent,
             viewport={"width": 1280, "height": 720},
         )
         try:
@@ -460,12 +474,12 @@ class Checker:
                         "page_stock_term": page_stock_term or "",
                     }
                     logger.info("Button attributes extracted: data-test=%r", btn_info["data_test"])
-                except (AttributeError, RuntimeError) as attr_e:
+                except (AttributeError, PlaywrightError, RuntimeError) as attr_e:
                     logger.warning("Could not read button attributes from handle: %s", attr_e)
         except Exception:
             if not browser.is_connected():
                 logger.warning("Shared Chromium browser disconnected; scheduling restart")
-                await self._reset_browser()
+                await self._reset_browser(expected_browser=browser)
             raise
         finally:
             try:
@@ -534,8 +548,8 @@ class Checker:
                 add_button["class"],
                 add_button["id"],
                 add_button["data_test"],
-                click_ok,
-                is_visible
+                not click_ok,
+                not is_visible,
             )
             if self._button_indicates_out_of_stock(add_button):
                 logger.info("Add-to-cart button indicates out of stock or alternative: %r / %r", btn_text, aria_label)
@@ -558,7 +572,9 @@ class Checker:
 
         logger.info("No add-to-cart button found")
         try:
-            snippet = self.fetch(url)[:200]
+            # requests is blocking; run it in a worker thread so it doesn't stall
+            # the other concurrent checks on the event loop.
+            snippet = (await asyncio.to_thread(self.fetch, url))[:200]
         except requests.RequestException:
             snippet = ""
         return False, f"No clear stock indicators. Snippet: {snippet}"

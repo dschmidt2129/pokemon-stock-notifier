@@ -85,26 +85,48 @@ def load_config(path="config.yml", env_path=".env"):
 
     email_env = load_email_env_config(env_path)
     if email_env:
-        cfg["email"] = {**cfg.get("email", {}), **email_env["email"]}
+        # `email:` with no value in YAML yields None; treat it as an empty mapping.
+        # A non-mapping value is left for validate_config to report.
+        base_email = cfg.get("email") or {}
+        if isinstance(base_email, dict):
+            cfg["email"] = {**base_email, **email_env["email"]}
 
     return cfg
+
+
+# Top-level keys ending in "_url" that are settings, not legacy product URLs.
+_NON_PRODUCT_URL_KEYS = {"webhook_url"}
 
 
 def build_product_list(cfg):
     products = cfg.get("products")
     if products:
-        return [
-            {
-                "name": product.get("name") or product.get("url"),
-                "url": product["url"],
-            }
-            for product in products
-            if product.get("url")
-        ]
+        if not isinstance(products, list):
+            raise ValueError("The 'products' config section must be a list")
+        product_list = []
+        for index, product in enumerate(products, start=1):
+            if not isinstance(product, dict):
+                raise ValueError(  # noqa: TRY004 - config validation exposes ValueError consistently
+                    f"Product entry #{index} must be a mapping with 'name' and 'url': {product!r}"
+                )
+            # Keep entries without a URL so validate_config can report them
+            # instead of silently dropping a misconfigured product.
+            product_list.append(
+                {
+                    "name": product.get("name") or product.get("url") or f"product #{index}",
+                    "url": product.get("url"),
+                }
+            )
+        return product_list
 
     fallback = []
     for key, value in cfg.items():
-        if key.endswith("_url") and isinstance(value, str):
+        if (
+            key.endswith("_url")
+            and key not in _NON_PRODUCT_URL_KEYS
+            and isinstance(value, str)
+            and value.strip()
+        ):
             fallback.append({"name": key, "url": value})
 
     return fallback

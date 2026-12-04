@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import time
 
 from backends import notify_desktop, notify_email, notify_webhook
@@ -17,7 +18,7 @@ async def main():
     interval = cfg.get("interval_seconds", 30)
     webhook = cfg.get("webhook_url")
     desktop = cfg.get("notify_desktop", True)
-    email_cfg = cfg.get("email", {})
+    email_cfg = cfg.get("email") or {}
     email_enabled = bool(email_cfg and any(email_cfg.get(k) for k in ("smtp_server", "from", "to")))
 
     cooldown_minutes = cfg.get("stock_notification_cooldown_minutes", 5)
@@ -41,10 +42,22 @@ async def main():
     max_concurrent = min(len(products), browser_concurrency)
     semaphore = asyncio.Semaphore(max_concurrent)
 
+    # Size the round cap from the worst case: every product exhausting all retries
+    # (each attempt is already hard-capped by checker_attempt_timeout), run in
+    # batches of max_concurrent, plus a little slack for context setup/teardown.
+    max_retries = 3
+    retry_delay = 3
+    worst_case_per_check = max_retries * checker_attempt_timeout + (max_retries - 1) * retry_delay
+    batches = math.ceil(len(products) / max_concurrent)
+    per_round_timeout = batches * worst_case_per_check + 30
+    round_number = 0
+
     async def _check(product):
         async with semaphore:
             try:
-                result = await checker.check(product["url"])
+                result = await checker.check(
+                    product["url"], max_retries=max_retries, retry_delay=retry_delay
+                )
                 return product, result, None
             except Exception as exc:  # noqa: BLE001 - isolate failures per product
                 return product, None, exc
@@ -53,8 +66,13 @@ async def main():
         while True:
             # Cap each round so a hung check cannot block the loop forever. Unlike threads,
             # asyncio tasks can be cancelled cleanly at their next await point on timeout.
-            per_round_timeout = max(90, len(products) * 15)
-            tasks = [asyncio.create_task(_check(p)) for p in products]
+            # Rotate the start position each round: the semaphore admits tasks in creation
+            # order, so without rotation the same tail products would be the ones cancelled
+            # every time a round runs long.
+            offset = round_number % len(products)
+            round_number += 1
+            ordered = products[offset:] + products[:offset]
+            tasks = [asyncio.create_task(_check(p)) for p in ordered]
             try:
                 done, pending = await asyncio.wait(tasks, timeout=per_round_timeout)
                 if pending:

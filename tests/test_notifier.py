@@ -16,9 +16,38 @@ def test_build_product_list_fallback_url_keys():
     ]
 
 
-def test_build_product_list_skips_missing_url():
+def test_build_product_list_missing_url_is_rejected_by_validation():
     cfg = {"products": [{"name": "Missing URL"}, {"name": "Valid", "url": "https://example.com"}]}
-    assert build_product_list(cfg) == [{"name": "Valid", "url": "https://example.com"}]
+    products = build_product_list(cfg)
+    assert products == [
+        {"name": "Missing URL", "url": None},
+        {"name": "Valid", "url": "https://example.com"},
+    ]
+    with pytest.raises(ValueError, match="Product entry missing 'url'"):
+        validate_config(cfg, products)
+
+
+def test_build_product_list_rejects_non_mapping_entry():
+    cfg = {"products": ["https://example.com"]}
+    with pytest.raises(ValueError, match="must be a mapping"):
+        build_product_list(cfg)
+
+
+def test_build_product_list_fallback_ignores_webhook_url():
+    cfg = {"webhook_url": "https://hooks.example.com", "first_url": "https://a.example.com"}
+    assert build_product_list(cfg) == [{"name": "first_url", "url": "https://a.example.com"}]
+
+
+def test_load_config_handles_null_email_section(tmp_path):
+    config_file = tmp_path / "config.yml"
+    env_file = tmp_path / ".env"
+    config_file.write_text(
+        "products:\n  - name: Example\n    url: https://example.com\nemail:\n",
+        encoding="utf-8",
+    )
+    env_file.write_text("SMTP_SERVER=smtp.example.com\n", encoding="utf-8")
+    cfg = load_config(str(config_file), str(env_file))
+    assert cfg["email"]["smtp_server"] == "smtp.example.com"
 
 
 def test_validate_config_rejects_missing_products():

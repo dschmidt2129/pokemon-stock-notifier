@@ -220,3 +220,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# graphify knowledge-graph output (graph, report, cache, cost tracker)
+graphify-out/
+
+CLAUDE.md
