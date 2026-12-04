@@ -5,7 +5,7 @@ from pathlib import Path
 
 import yaml
 
-from backends import WEBHOOK_FORMATS
+from backends import WEBHOOK_FORMATS, email_is_encrypted, parse_recipients
 
 EMAIL_ENV_KEYS = (
     "SMTP_SERVER",
@@ -345,6 +345,16 @@ def validate_config(cfg, products):
                 f"{env_key} must be true or false (also accepted: yes/no, on/off, 1/0); "
                 f"got {value!r}"
             )
+
+    if not parse_recipients(email_cfg.get("to")):
+        raise ValueError("EMAIL_TO must contain at least one email address")
+
+    if email_cfg.get("username") and email_cfg.get("password") and not email_is_encrypted(email_cfg):
+        raise ValueError(
+            "EMAIL_USE_TLS is off and the port isn't 465, so the SMTP password would be "
+            "sent unencrypted. Set EMAIL_USE_TLS=true (port 587) or use port 465 with "
+            "EMAIL_USE_SSL=true"
+        )
 
 
 def _parse_port(value):

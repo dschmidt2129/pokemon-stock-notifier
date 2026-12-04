@@ -139,7 +139,12 @@ EMAIL_USE_SSL=false
 
 - `SMTP_PORT` defaults to `587` (STARTTLS when `EMAIL_USE_TLS` is true, the default). Port
   `465` always uses an SSL connection, whatever `EMAIL_USE_SSL` says.
-- `EMAIL_TO` accepts a comma-separated list.
+- The mail server's certificate and host name are verified, so the connection fails rather
+  than sending your password to an impostor. A server with a self-signed or expired
+  certificate is therefore rejected.
+- The notifier won't send `EMAIL_PASSWORD` over an unencrypted connection: with a username
+  and password set, `EMAIL_USE_TLS=false` on a port other than `465` is refused at startup.
+- `EMAIL_TO` accepts a comma-separated list and must contain at least one address.
 - `EMAIL_BODY` may use `{product_name}` and `{url}`. Other `{placeholders}` are left as
   written; a template that cannot be filled in is sent as-is. Without `EMAIL_BODY` the email
   contains the checker's result and the product URL.

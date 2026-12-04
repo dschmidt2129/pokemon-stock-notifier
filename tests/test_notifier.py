@@ -603,6 +603,11 @@ def _email_env(tmp_path, extra):
         ("SMTP_PORT=70000\n", "SMTP_PORT"),
         ("EMAIL_USE_TLS=ture\n", "EMAIL_USE_TLS"),
         ("EMAIL_USE_SSL=maybe\n", "EMAIL_USE_SSL"),
+        ("EMAIL_TO=, ,\n", "EMAIL_TO"),
+        (
+            "SMTP_PORT=25\nEMAIL_USE_TLS=false\nEMAIL_USERNAME=u\nEMAIL_PASSWORD=p\n",
+            "unencrypted",
+        ),
     ],
 )
 def test_validate_config_rejects_bad_email_settings_at_startup(tmp_path, extra, message):
@@ -612,7 +617,14 @@ def test_validate_config_rejects_bad_email_settings_at_startup(tmp_path, extra, 
 
 
 @pytest.mark.parametrize(
-    "extra", ["SMTP_PORT=465\n", "SMTP_PORT=\n", "EMAIL_USE_TLS=no\nEMAIL_USE_SSL=\n", ""]
+    "extra",
+    [
+        "SMTP_PORT=465\n",
+        "SMTP_PORT=\n",
+        "EMAIL_USE_TLS=no\nEMAIL_USE_SSL=\n",  # no password, so nothing secret to expose
+        "SMTP_PORT=465\nEMAIL_USE_TLS=false\nEMAIL_USERNAME=u\nEMAIL_PASSWORD=p\n",
+        "",
+    ],
 )
 def test_validate_config_accepts_good_or_empty_email_settings(tmp_path, extra):
     cfg, products = _email_env(tmp_path, extra)

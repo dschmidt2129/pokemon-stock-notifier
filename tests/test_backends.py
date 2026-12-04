@@ -10,6 +10,7 @@ from backends import (
     notify_desktop,
     notify_email,
     notify_webhook,
+    parse_recipients,
     redact_secrets,
     uninstall_log_redaction,
 )
@@ -241,8 +242,41 @@ def test_notify_email_uses_tls_and_sends_message():
     smtp_cls.assert_called_once_with("smtp.example.com", 587, timeout=10)
     ssl_cls.assert_not_called()
     mock_smtp.starttls.assert_called_once()
+    _assert_verifying_context(mock_smtp.starttls.call_args.kwargs["context"])
     mock_smtp.login.assert_called_once_with("user", "pass")
     mock_smtp.send_message.assert_called_once()
+
+
+def _assert_verifying_context(context):
+    import ssl
+
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+
+
+def test_notify_email_refuses_password_over_plaintext():
+    cfg = {
+        "smtp_server": "smtp.example.com", "smtp_port": 25, "username": "user",
+        "password": "pass", "from": "a@example.com", "to": "b@example.com",
+        "use_tls": False, "use_ssl": False,
+    }
+    with patch("backends.smtplib.SMTP") as smtp_cls:
+        assert notify_email(cfg, "T", "M") is False
+    smtp_cls.assert_not_called()
+
+
+def test_notify_email_skips_recipient_list_with_no_addresses():
+    cfg = {"smtp_server": "smtp.example.com", "from": "a@example.com", "to": " , ,"}
+    with patch("backends.smtplib.SMTP") as smtp_cls:
+        assert notify_email(cfg, "T", "M") is False
+    smtp_cls.assert_not_called()
+
+
+def test_parse_recipients():
+    assert parse_recipients("a@x.com, b@x.com,,") == ["a@x.com", "b@x.com"]
+    assert parse_recipients(["a@x.com", " "]) == ["a@x.com"]
+    assert parse_recipients(None) == []
 
 
 def test_notify_email_uses_ssl_when_requested():
@@ -261,7 +295,9 @@ def test_notify_email_uses_ssl_when_requested():
     with patch("backends.smtplib.SMTP_SSL", return_value=mock_context) as ssl_cls:
         notify_email(cfg, "Stock Alert", "Item is in stock")
 
-    ssl_cls.assert_called_once_with("smtp.example.com", 465, timeout=10)
+    ssl_cls.assert_called_once()
+    assert ssl_cls.call_args.args == ("smtp.example.com", 465)
+    _assert_verifying_context(ssl_cls.call_args.kwargs["context"])
     mock_smtp.send_message.assert_called_once()
 
 
@@ -280,7 +316,7 @@ def test_notify_email_port_465_with_default_tls_skips_starttls():
     with patch("backends.smtplib.SMTP_SSL", return_value=mock_context) as ssl_cls, patch("backends.smtplib.SMTP") as smtp_cls:
         notify_email(cfg, "Stock Alert", "Item is in stock")
 
-    ssl_cls.assert_called_once_with("smtp.example.com", 465, timeout=10)
+    assert ssl_cls.call_args.args == ("smtp.example.com", 465)
     smtp_cls.assert_not_called()
     mock_smtp.starttls.assert_not_called()
     mock_smtp.send_message.assert_called_once()

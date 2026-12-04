@@ -1,6 +1,7 @@
 import logging
 import re
 import smtplib
+import ssl
 import threading
 import time
 from email.message import EmailMessage
@@ -237,6 +238,24 @@ def uninstall_log_redaction():
     _redacted_secrets.clear()
 
 
+def parse_recipients(to_addrs):
+    """EMAIL_TO as a list of addresses: a comma-separated string or a list, blanks dropped."""
+    if not to_addrs:
+        return []
+    if isinstance(to_addrs, str):
+        to_addrs = to_addrs.split(",")
+    return [str(addr).strip() for addr in to_addrs if str(addr).strip()]
+
+
+def email_is_encrypted(email_cfg):
+    """True if the SMTP connection will be encrypted (SSL, port 465, or STARTTLS)."""
+    try:
+        port = int(email_cfg.get("smtp_port", 587))
+    except (TypeError, ValueError):
+        port = 587
+    return bool(email_cfg.get("use_ssl", False)) or port == 465 or bool(email_cfg.get("use_tls", True))
+
+
 def notify_email(email_cfg, title, message, body=""):
     """Send the alert email. Return True if it was sent, False otherwise."""
     try:
@@ -245,7 +264,7 @@ def notify_email(email_cfg, title, message, body=""):
         username = email_cfg.get("username")
         password = email_cfg.get("password")
         from_addr = email_cfg.get("from")
-        to_addrs = email_cfg.get("to")
+        to_addrs = parse_recipients(email_cfg.get("to"))
         subject_prefix = email_cfg.get("subject_prefix", "")
         use_tls = email_cfg.get("use_tls", True)
         use_ssl = email_cfg.get("use_ssl", False)
@@ -254,8 +273,13 @@ def notify_email(email_cfg, title, message, body=""):
             logger.warning("Email notification skipped because email config is incomplete")
             return False
 
-        if isinstance(to_addrs, str):
-            to_addrs = [addr.strip() for addr in to_addrs.split(",") if addr.strip()]
+        if username and password and not email_is_encrypted(email_cfg):
+            # validate_config refuses this at startup; this guards direct callers too.
+            logger.error(
+                "Email notification skipped: refusing to send the SMTP password over an "
+                "unencrypted connection (enable EMAIL_USE_TLS or use port 465)"
+            )
+            return False
 
         email_message = EmailMessage()
         email_message["Subject"] = f"{subject_prefix} {title}".strip()
@@ -267,14 +291,18 @@ def notify_email(email_cfg, title, message, body=""):
         # Port 465 is implicit TLS. Decide once, so STARTTLS is never attempted on a
         # connection that is already encrypted.
         use_ssl = bool(use_ssl) or smtp_port == 465
+        # Without an explicit context, smtplib encrypts but does NOT check the server's
+        # certificate or host name, so anyone able to intercept the connection could
+        # pose as the mail server and read the password. Verify both.
+        tls_context = ssl.create_default_context()
         if use_ssl:
-            smtp = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=10)
+            smtp = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=10, context=tls_context)
         else:
             smtp = smtplib.SMTP(smtp_server, smtp_port, timeout=10)
 
         with smtp as server:
             if not use_ssl and use_tls:
-                server.starttls()
+                server.starttls(context=tls_context)
             if username and password:
                 server.login(username, password)
             server.send_message(email_message)
