@@ -77,6 +77,27 @@ _BOT_CHECK_TERMS = [
 # mark a normal product page as blocked forever.
 _BOT_CHECK_TITLE_TERMS = [*_BOT_CHECK_TERMS, "captcha"]
 
+# Target's interim "please wait" overlay (shown in a floating-UI portal while its bot
+# check runs) is recognised by its text, which is stabler than its generated CSS classes.
+_OVERLAY_LOADING_SIGNALS = (
+    "loading screen",
+    "almost there",
+    "thank you for your patience",
+    "loading content",
+)
+_PORTAL_TEXT_JS = """
+    () => Array.from(document.querySelectorAll('[data-floating-ui-portal]'))
+              .map(p => p.textContent.trim().toLowerCase()).join(' ')
+"""
+# True once no portal shows any of the loading signals (passed in as the argument).
+_OVERLAY_CLEARED_JS = """
+    (signals) => {
+        const text = Array.from(document.querySelectorAll('[data-floating-ui-portal]'))
+            .map(p => p.textContent.trim().toLowerCase()).join(' ');
+        return !signals.some(s => text.includes(s));
+    }
+"""
+
 # Resource types that never affect add-to-cart button state/visibility but make up the
 # bulk of page weight; blocking them cuts CPU, RAM and load time per check considerably.
 _BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
@@ -547,15 +568,17 @@ class Checker:
             # On fast machines this overlay is still active when the click is attempted,
             # causing false results.  Wait for it to clear before proceeding.
             try:
-                portal_text = await page.evaluate("""
-                    () => Array.from(document.querySelectorAll('[data-floating-ui-portal]'))
-                              .map(p => p.textContent.trim().toLowerCase()).join(' ')
-                """)
-                bot_check_signals = ["loading screen", "almost there", "thank you for your patience", "loading content"]
-                if any(s in portal_text for s in bot_check_signals):
+                portal_text = await page.evaluate(_PORTAL_TEXT_JS)
+                if any(s in portal_text for s in _OVERLAY_LOADING_SIGNALS):
                     logger.debug("Target bot-check overlay detected; waiting for it to clear")
                     try:
-                        await page.wait_for_selector(".styles_overlay__AJMdo", state="hidden", timeout=8000)
+                        # Wait until the overlay's loading text is gone: the same test that
+                        # detected it. (Not a CSS class name: Target's are generated, e.g.
+                        # "styles_overlay__AJMdo", change with every site build, and a
+                        # selector that no longer matches counts as "hidden" immediately.)
+                        await page.wait_for_function(
+                            _OVERLAY_CLEARED_JS, arg=list(_OVERLAY_LOADING_SIGNALS), timeout=8000
+                        )
                         logger.debug("Bot-check overlay cleared")
                         # After the challenge clears, Target re-renders the page and makes stock
                         # API calls.  Wait for network idle so the button reaches its final state.

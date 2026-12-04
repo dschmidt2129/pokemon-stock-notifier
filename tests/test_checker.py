@@ -304,6 +304,36 @@ class TestPageCheckFlow:
         assert click_ok is False
         handle.click.assert_awaited_once()  # an overlay is a real answer, not retried
 
+    @staticmethod
+    def _page_with_loading_overlay(handles):
+        page = _fake_page(handles)
+        base_evaluate = page.evaluate.side_effect
+
+        def evaluate(script):
+            if "data-floating-ui-portal" in script and "join" in script:
+                return "almost there... thank you for your patience"
+            return base_evaluate(script)
+
+        page.evaluate = AsyncMock(side_effect=evaluate)
+        page.wait_for_function = AsyncMock()
+        return page
+
+    async def test_loading_overlay_is_waited_out_by_its_text_not_a_css_class(self):
+        page = self._page_with_loading_overlay([_clickable_handle()])
+        (_, click_ok), _ = await _run_page_check(page)
+        assert click_ok is True
+        page.wait_for_function.assert_awaited_once()
+        kwargs = page.wait_for_function.await_args.kwargs
+        assert "almost there" in kwargs["arg"]
+        waited_selectors = [c.args[0] for c in page.wait_for_selector.await_args_list]
+        assert not any("styles_" in selector for selector in waited_selectors)
+
+    async def test_loading_overlay_that_never_clears_is_blocked(self):
+        page = self._page_with_loading_overlay([_clickable_handle()])
+        page.wait_for_function = AsyncMock(side_effect=PlaywrightError("Timeout 8000ms exceeded"))
+        result, _ = await _run_page_check(page)
+        assert result == (None, None)
+
     async def test_user_agent_follows_browser_version(self):
         context = MagicMock(
             add_init_script=AsyncMock(), route=AsyncMock(),

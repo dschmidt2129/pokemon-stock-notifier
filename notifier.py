@@ -41,6 +41,46 @@ LOG_FILE_BACKUPS = 3
 DEFAULT_JITTER_PERCENT = 15
 
 
+class SafeRotatingFileHandler(RotatingFileHandler):
+    """A RotatingFileHandler that keeps working when rotation is refused.
+
+    On Windows the log file can't be renamed while another program has it open (e.g.
+    `Get-Content notifier.log -Wait`, or a `--test-alert` run). The standard handler
+    then reports a "--- Logging error ---" traceback on the console for every message.
+    This one keeps writing to the current file and tries rotating again a minute later.
+    """
+
+    ROTATION_RETRY_SECONDS = 60
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._rotation_blocked_until = 0.0
+        self._rotation_failure_noted = False
+
+    def shouldRollover(self, record):
+        if time.monotonic() < self._rotation_blocked_until:
+            return False
+        return super().shouldRollover(record)
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except OSError as exc:
+            self._rotation_blocked_until = time.monotonic() + self.ROTATION_RETRY_SECONDS
+            if self.stream is None:
+                self.stream = self._open()  # the failed rollover closed it
+            if not self._rotation_failure_noted:
+                self._rotation_failure_noted = True
+                # Written directly: logging from inside a handler could recurse.
+                self.stream.write(
+                    f"--- log rotation postponed ({exc.strerror or exc}); is "
+                    f"{os.path.basename(self.baseFilename)} open in another program? "
+                    f"Retrying every {self.ROTATION_RETRY_SECONDS}s ---\n"
+                )
+        else:
+            self._rotation_failure_noted = False
+
+
 class _StartupBuffer(logging.Handler):
     """Holds WARNING+ records logged before the log file is set up (config warnings
     such as an unknown setting), so apply_logging_config can write them to the file."""
@@ -98,7 +138,7 @@ def apply_logging_config(cfg):
     path = os.path.abspath(resolve_path(log_file))
     if any(getattr(handler, "baseFilename", None) == path for handler in root.handlers):
         return  # already logging there
-    handler = RotatingFileHandler(
+    handler = SafeRotatingFileHandler(
         path, maxBytes=LOG_FILE_MAX_BYTES, backupCount=LOG_FILE_BACKUPS, encoding="utf-8", delay=True
     )
     handler.setFormatter(logging.Formatter(LOG_FORMAT))
@@ -201,11 +241,7 @@ async def send_alerts(
     title = f"{name} In Stock"
     message = f"{details} -- {url}"
     if desktop:
-        _start_background(
-            asyncio.get_running_loop().run_in_executor(
-                _get_desktop_executor(), notify_desktop, title, message
-            )
-        )
+        _show_desktop_popup(title, message)
 
     if not webhook_url and not email_enabled:
         return True
@@ -258,6 +294,25 @@ def _start_background(awaitable):
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     return task
+
+
+def _show_desktop_popup(title, message):
+    """Show a desktop notification in the background (never awaited; see send_alerts)."""
+    _start_background(
+        asyncio.get_running_loop().run_in_executor(
+            _get_desktop_executor(), notify_desktop, title, message
+        )
+    )
+
+
+def desktop_summary(alerts):
+    """Title and message for one desktop popup covering a round's ``alerts``, a list of
+    ``(name, url, details)``. One product gets the usual single-product popup."""
+    if len(alerts) == 1:
+        name, url, details = alerts[0]
+        return f"{name} In Stock", f"{details} -- {url}"
+    names = ", ".join(name for name, _, _ in alerts)
+    return f"{len(alerts)} products in stock", names
 
 
 def _shutdown_desktop_notifications():
@@ -531,7 +586,7 @@ async def main():
                 name=product["name"],
                 url=product["url"],
                 details=result.details,
-                desktop=desktop,
+                desktop=False,  # one combined popup per round instead (see the loop)
                 webhook_url=webhook,
                 webhook_format=webhook_format,
                 email_cfg=email_cfg,
@@ -627,6 +682,15 @@ async def main():
                     pending_alerts.append((product, result, now))
                     continue
                 last_in_stock[url] = next_stock_state(result.status, last_in_stock[url])
+
+            # One desktop popup for the whole round. Popups each hold a thread while on
+            # screen (about 10s), so one per product would trickle in for minutes during
+            # a big restock and stack up on screen.
+            if desktop and pending_alerts:
+                _show_desktop_popup(*desktop_summary([
+                    (product["name"], product["url"], result.details)
+                    for product, result, _ in pending_alerts
+                ]))
 
             # Send this round's alerts at the same time, so one slow delivery (a slow mail
             # server, say) doesn't hold up the others; webhook posts still go out one at

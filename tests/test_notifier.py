@@ -16,6 +16,7 @@ from notifier import (
     alert_retry_delay,
     apply_logging_config,
     blocked_pause_seconds,
+    desktop_summary,
     cli,
     jittered_interval,
     main,
@@ -856,6 +857,58 @@ async def test_webhook_posts_go_out_one_at_a_time_while_alerts_run_concurrently(
         ))
     assert results == [True, True, True]
     assert peak == 1
+
+
+def test_desktop_summary_for_one_and_several_products():
+    assert desktop_summary([("ETB", "https://t.co/x", "usable")]) == (
+        "ETB In Stock", "usable -- https://t.co/x"
+    )
+    title, message = desktop_summary([("A", "u1", "d"), ("B", "u2", "d"), ("C", "u3", "d")])
+    assert title == "3 products in stock"
+    assert message == "A, B, C"
+
+
+async def test_main_shows_one_desktop_popup_per_round():
+    cfg = {**_cfg("a", "b", "c"), "notify_desktop": True}
+    with patch("notifier._show_desktop_popup") as popup:
+        alerts, _ = await _run_main(cfg, {"a": [IN], "b": [IN], "c": [OUT]}, [0], rounds=1)
+    assert alerts.await_count == 2
+    popup.assert_called_once()
+    assert popup.call_args.args[0] == "2 products in stock"
+    # send_alerts must not show its own popup on top of the combined one.
+    assert all(call.kwargs["desktop"] is False for call in alerts.await_args_list)
+
+
+def test_log_rotation_refused_by_windows_keeps_logging_quietly(tmp_path):
+    import logging
+
+    path = tmp_path / "notifier.log"
+    handler = notifier.SafeRotatingFileHandler(
+        str(path), maxBytes=200, backupCount=2, encoding="utf-8", delay=True
+    )
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    handler.handleError = MagicMock()  # the standard "--- Logging error ---" path
+    rotate_attempts = []
+
+    def refuse(source, dest):
+        rotate_attempts.append(dest)
+        raise PermissionError(13, "The process cannot access the file")
+
+    handler.rotate = refuse
+    logger = logging.getLogger("test.safe_rotation")
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        for i in range(30):
+            logger.warning("message %02d %s", i, "x" * 20)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    text = path.read_text(encoding="utf-8")
+    handler.handleError.assert_not_called()
+    assert "message 00" in text and "message 29" in text  # nothing lost
+    assert text.count("log rotation postponed") == 1
+    assert len(rotate_attempts) == 1  # not retried on every message
 
 
 def test_blocked_pause_doubles_and_is_capped():

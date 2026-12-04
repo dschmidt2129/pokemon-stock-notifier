@@ -111,7 +111,7 @@ the closest valid name.
 | `user_agent` | `""` | User-Agent for the browser. Empty uses a desktop Chrome User-Agent with the installed Chromium's version, so it matches what the browser reports elsewhere. A custom value should claim the same Chrome version, or it is an easy bot signal. |
 | `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. Only one running notifier can use a state file at a time (see [Running](#running)). |
 | `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. At `INFO` each check is one line; `DEBUG` adds the checker's step-by-step detail (buttons found, click test, timings) for diagnosing detection problems. It applies to the notifier's own messages; other libraries stay at `INFO` so their internals don't bury that detail. |
-| `log_file` | `notifier.log` | Also write the log to this file, rotated at about 1 MB with 3 old copies kept (`notifier.log.1` …). `""` logs to the console only. Git-ignored; webhook URLs are masked in it too. |
+| `log_file` | `notifier.log` | Also write the log to this file, rotated at about 1 MB with 3 old copies kept (`notifier.log.1` …). `""` logs to the console only. Git-ignored; webhook URLs are masked in it too. On Windows the file can't be rotated while another program has it open (e.g. `Get-Content notifier.log -Wait`); rotation is then postponed, with a note in the file, and retried every minute. |
 
 `config.yml`, `.env` and a relative `state_file` are always looked up in the project folder
 (next to `notifier.py`), so the notifier can be started from any folder, a scheduled task
@@ -235,7 +235,10 @@ is alerted straight away.
 When several products restock in the same round, their alerts are sent at the same time,
 so one slow delivery (a slow mail server, say) doesn't delay the others. Webhook posts are
 the exception: they go out one at a time, because Discord rate-limits a burst of messages
-to one webhook, and posts sent all at once would keep colliding until they gave up.
+to one webhook, and posts sent all at once would keep colliding until they gave up. The
+desktop shows one popup per round: the usual one for a single product, or "3 products in
+stock: A, B, C" when several restock together, instead of a popup per product trickling
+in over a minute or more.
 
 ## Testing your alerts
 
