@@ -34,6 +34,14 @@ _REMOVED_KEYS = ("check_delay_seconds",)
 
 logger = logging.getLogger(__name__)
 
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+DEFAULT_LOG_FILE = "notifier.log"
+
+
+class ConfigError(ValueError):
+    """A problem with config.yml or .env that the user has to fix. The message says what
+    to change; the entry point shows it as one line instead of a traceback."""
+
 
 def parse_env_bool(value):
     if value is None:
@@ -174,8 +182,23 @@ def resolve_path(path):
 def load_config(path="config.yml", env_path=".env"):
     path = resolve_path(path)
     env_path = resolve_path(env_path)
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f) or {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        raise ConfigError(
+            f"{path} not found. Create it (see the README's Setup section) and list "
+            "the products to watch"
+        ) from None
+    except OSError as exc:
+        raise ConfigError(f"Could not read {path}: {exc}") from None
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{path} is not valid YAML: {exc}") from None
+    if not isinstance(cfg, dict):
+        raise ConfigError(
+            f"{path} must contain settings (`name: value` lines, such as `products:`), "
+            f"not a {type(cfg).__name__}"
+        )
 
     for key in _REMOVED_KEYS:
         if key in cfg:
@@ -217,11 +240,11 @@ def build_product_list(cfg):
     products = cfg.get("products")
     if products:
         if not isinstance(products, list):
-            raise ValueError("The 'products' config section must be a list")
+            raise ConfigError("The 'products' config section must be a list")
         product_list = []
         for index, product in enumerate(products, start=1):
             if not isinstance(product, dict):
-                raise ValueError(  # noqa: TRY004 - config validation exposes ValueError consistently
+                raise ConfigError(  # noqa: TRY004 - config validation exposes ValueError consistently
                     f"Product entry #{index} must be a mapping with 'name' and 'url': {product!r}"
                 )
             # Keep entries without a URL so validate_config can report them
@@ -262,15 +285,15 @@ def _is_int(value):
 
 def validate_config(cfg, products):
     if not products:
-        raise ValueError("No products configured in config.yml")
+        raise ConfigError("No products configured in config.yml")
 
     seen_urls = {}
     for product in products:
         if not product.get("url"):
-            raise ValueError(f"Product entry missing 'url': {product}")
+            raise ConfigError(f"Product entry missing 'url': {product}")
         url = product["url"]
         if not _is_web_url(url):
-            raise ValueError(
+            raise ConfigError(
                 f"Product {product.get('name')!r} has an invalid url {url!r}: use the full "
                 "address from the browser, starting with https://"
             )
@@ -286,7 +309,7 @@ def validate_config(cfg, products):
         # Stock state is tracked per URL, so two entries with the same URL would
         # silently share it (one alert for both). Make the mistake visible instead.
         if url in seen_urls:
-            raise ValueError(
+            raise ConfigError(
                 f"Products {seen_urls[url]!r} and {product.get('name')!r} have the same url; "
                 "each product needs a unique url"
             )
@@ -294,60 +317,74 @@ def validate_config(cfg, products):
 
     max_attempts = cfg.get("checker_max_attempts")
     if max_attempts is not None and (not _is_int(max_attempts) or max_attempts <= 0):
-        raise ValueError("checker_max_attempts must be a positive integer")
+        raise ConfigError("checker_max_attempts must be a positive integer")
 
-    if cfg.get("checker_retry_delay_seconds") is not None:
-        delay = cfg["checker_retry_delay_seconds"]
-        if not _is_int(delay) or delay < 0:
-            raise ValueError("checker_retry_delay_seconds must be a non-negative integer")
+    for key in ("checker_retry_delay_seconds", "checker_blocked_retry_delay_seconds"):
+        delay = cfg.get(key)
+        if delay is not None and (not _is_int(delay) or delay < 0):
+            raise ConfigError(f"{key} must be a non-negative integer")
+
+    jitter = cfg.get("interval_jitter_percent")
+    if jitter is not None and (not _is_int(jitter) or not 0 <= jitter <= 50):
+        raise ConfigError("interval_jitter_percent must be a whole number from 0 to 50")
+
+    log_level = cfg.get("log_level")
+    if log_level is not None and (
+        not isinstance(log_level, str) or log_level.upper() not in LOG_LEVELS
+    ):
+        raise ConfigError("log_level must be one of: " + ", ".join(LOG_LEVELS))
+
+    log_file = cfg.get("log_file")
+    if log_file is not None and not isinstance(log_file, str):
+        raise ConfigError('log_file must be a file path (or "" to log to the console only)')
 
     interval = cfg.get("interval_seconds")
     if interval is not None and (not _is_int(interval) or interval <= 0):
-        raise ValueError("interval_seconds must be a positive integer")
+        raise ConfigError("interval_seconds must be a positive integer")
 
     if cfg.get("stock_notification_cooldown_minutes") is not None:
         cooldown = cfg["stock_notification_cooldown_minutes"]
         if not _is_int(cooldown) or cooldown < 0:
-            raise ValueError(
+            raise ConfigError(
                 "stock_notification_cooldown_minutes must be a non-negative integer"
             )
 
     if cfg.get("checker_attempt_timeout_seconds") is not None:
         attempt_timeout = cfg["checker_attempt_timeout_seconds"]
         if not _is_int(attempt_timeout) or attempt_timeout <= 0:
-            raise ValueError("checker_attempt_timeout_seconds must be a positive integer")
+            raise ConfigError("checker_attempt_timeout_seconds must be a positive integer")
 
     if cfg.get("browser_concurrency") is not None:
         browser_concurrency = cfg["browser_concurrency"]
         if not _is_int(browser_concurrency) or browser_concurrency <= 0:
-            raise ValueError("browser_concurrency must be a positive integer")
+            raise ConfigError("browser_concurrency must be a positive integer")
 
     state_file = cfg.get("state_file")
     if state_file is not None and not isinstance(state_file, str):
-        raise ValueError(
+        raise ConfigError(
             "state_file must be a file path (or \"\" to disable saving stock state)"
         )
 
     notify_desktop = cfg.get("notify_desktop")
     if notify_desktop is not None and not isinstance(notify_desktop, bool):
         # A quoted "false" is a non-empty string, which would turn popups *on*.
-        raise ValueError("notify_desktop must be true or false (without quotes)")
+        raise ConfigError("notify_desktop must be true or false (without quotes)")
 
     for key in ("webhook_url", "user_agent"):
         # The value itself is never put in the message: webhook_url is a secret.
         if cfg.get(key) is not None and not isinstance(cfg[key], str):
-            raise ValueError(f"{key} must be text")
+            raise ConfigError(f"{key} must be text")
 
     if cfg.get("webhook_url") and not _is_web_url(cfg["webhook_url"]):
         # Again without the value: even a mistyped webhook URL may contain the token.
-        raise ValueError(
+        raise ConfigError(
             "The webhook URL (WEBHOOK_URL in .env, or webhook_url) is not a valid web "
             "address: it must be the full URL starting with https://, with no spaces"
         )
 
     webhook_format = cfg.get("webhook_format")
     if webhook_format is not None and webhook_format not in WEBHOOK_FORMATS:
-        raise ValueError(
+        raise ConfigError(
             "webhook_format must be one of: " + ", ".join(WEBHOOK_FORMATS)
         )
 
@@ -356,7 +393,7 @@ def validate_config(cfg, products):
         return
 
     if not isinstance(email_cfg, dict):
-        raise ValueError(  # noqa: TRY004 - config validation exposes ValueError consistently
+        raise ConfigError(  # noqa: TRY004 - config validation exposes ValueError consistently
             "The 'email' config section must be a mapping"
         )
 
@@ -367,7 +404,7 @@ def validate_config(cfg, products):
 
     missing = [field for field in ("smtp_server", "from", "to") if not email_cfg.get(field)]
     if missing:
-        raise ValueError(
+        raise ConfigError(
             "Email config is incomplete. Add the following fields: " + ", ".join(missing)
         )
 
@@ -375,13 +412,13 @@ def validate_config(cfg, products):
     # the webhook has failed and email is the only way left to reach you.
     port = email_cfg.get("smtp_port")
     if port not in (None, "") and _parse_port(port) is None:
-        raise ValueError(
+        raise ConfigError(
             f"SMTP_PORT must be a whole number from 1 to 65535 (got {port!r})"
         )
     for key, env_key in (("use_tls", "EMAIL_USE_TLS"), ("use_ssl", "EMAIL_USE_SSL")):
         value = email_cfg.get(key)
         if value is not None and not isinstance(value, bool):
-            raise ValueError(
+            raise ConfigError(
                 f"{env_key} must be true or false (also accepted: yes/no, on/off, 1/0); "
                 f"got {value!r}"
             )
@@ -393,15 +430,15 @@ def validate_config(cfg, products):
         try:
             ssl.create_default_context(cafile=str(ca_file))
         except (OSError, ssl.SSLError, TypeError) as exc:
-            raise ValueError(
+            raise ConfigError(
                 f"EMAIL_CA_FILE could not be loaded as a certificate file ({ca_file}): {exc}"
             ) from exc
 
     if not parse_recipients(email_cfg.get("to")):
-        raise ValueError("EMAIL_TO must contain at least one email address")
+        raise ConfigError("EMAIL_TO must contain at least one email address")
 
     if email_cfg.get("username") and email_cfg.get("password") and not email_is_encrypted(email_cfg):
-        raise ValueError(
+        raise ConfigError(
             "EMAIL_USE_TLS is off and the port isn't 465, so the SMTP password would be "
             "sent unencrypted. Set EMAIL_USE_TLS=true (port 587) or use port 465 with "
             "EMAIL_USE_SSL=true"

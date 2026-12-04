@@ -1,7 +1,9 @@
 import json
 from unittest.mock import patch
 
-from state import load_state, save_state
+import pytest
+
+from state import StateLock, StateLockedError, load_state, save_state
 
 URLS = ["https://t.example/a", "https://t.example/b"]
 
@@ -88,6 +90,19 @@ def test_failed_save_leaves_no_temp_file(tmp_path):
     path.mkdir()  # a directory where the file should be: the final rename fails
     assert save_state(str(path), {URLS[0]: True}, {URLS[0]: 1.0}) is False
     assert not (tmp_path / "state.json.tmp").exists()
+
+
+def test_state_lock_is_exclusive_and_released(tmp_path):
+    state_file = tmp_path / "stock_state.json"
+    first = StateLock(state_file).acquire()
+    try:
+        with pytest.raises(StateLockedError, match="already running"):
+            StateLock(state_file).acquire()
+    finally:
+        first.release()
+    with StateLock(state_file):  # free again once released
+        pass
+    first.release()  # releasing twice is harmless
 
 
 def test_save_failure_is_reported_not_raised(tmp_path, caplog):

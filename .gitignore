@@ -3,6 +3,11 @@
 # Notifier runtime state (remembered stock status / alert times)
 stock_state.json
 stock_state.json.tmp
+stock_state.json.lock
+
+# Notifier log file and its rotated copies (notifier.log is also covered by *.log)
+notifier.log
+notifier.log.*
 
 .vscode/
 

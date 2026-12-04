@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import urlparse
@@ -63,8 +64,14 @@ _BOT_CHECK_TERMS = [
     "verify you are human",
     "verify you're human",
     "are you a robot",
-    "captcha",
+    "complete the captcha",
+    "solve the captcha",
+    "captcha challenge",
 ]
+# A bare "captcha" counts only in the page *title*: in the body it also appears in
+# ordinary notices such as "This site is protected by reCAPTCHA", which would otherwise
+# mark a normal product page as blocked forever.
+_BOT_CHECK_TITLE_TERMS = [*_BOT_CHECK_TERMS, "captcha"]
 
 # Resource types that never affect add-to-cart button state/visibility but make up the
 # bulk of page weight; blocking them cuts CPU, RAM and load time per check considerably.
@@ -88,33 +95,49 @@ _BLOCKED_DOMAINS = (
 )
 
 _USER_AGENT_TEMPLATE = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "Mozilla/5.0 ({platform}) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
 )
+# The platform part of a desktop Chrome User-Agent, per OS (Chrome reports these frozen
+# values on every version of each OS).
+_UA_PLATFORMS = {
+    "win32": "Windows NT 10.0; Win64; x64",
+    "darwin": "Macintosh; Intel Mac OS X 10_15_7",
+    "linux": "X11; Linux x86_64",
+}
 # Only used if the browser's version can't be read.
 _FALLBACK_CHROME_MAJOR = "131"
 
 
-def default_user_agent(browser_version=None):
-    """A desktop Chrome User-Agent matching the running Chromium's major version.
+def default_user_agent(browser_version=None, platform=None):
+    """A desktop Chrome User-Agent matching the running Chromium's version and OS.
 
     Headless Chromium's own User-Agent says "HeadlessChrome", so it is replaced. The
-    replacement must claim the *real* version: Chromium still reports it in other
-    places (the Sec-CH-UA request headers, navigator.userAgentData), and a mismatch
-    there is an easy bot signal. Chrome itself reports minor versions as 0.0.0.
+    replacement must claim the *real* version and OS: Chromium still reports both in
+    other places (the Sec-CH-UA request headers, navigator.platform and
+    navigator.userAgentData), and a mismatch there is an easy bot signal. Chrome itself
+    reports minor versions as 0.0.0.
     """
     major = ""
     if isinstance(browser_version, str):
         major = browser_version.split(".", 1)[0]
     if not major.isdigit():
         major = _FALLBACK_CHROME_MAJOR
-    return _USER_AGENT_TEMPLATE.format(major=major)
+    platform = platform or sys.platform
+    ua_platform = next(
+        (value for prefix, value in _UA_PLATFORMS.items() if platform.startswith(prefix)),
+        _UA_PLATFORMS["linux"],
+    )
+    return _USER_AGENT_TEMPLATE.format(platform=ua_platform, major=major)
 
 logger = logging.getLogger(__name__)
 stealth = Stealth()
 
 
 _SNIPPET_LENGTH = 200
+# Seconds to wait before retrying after a bot-check page (config:
+# checker_blocked_retry_delay_seconds).
+DEFAULT_BLOCKED_RETRY_DELAY = 15
 # Click-test outcomes that may only mean the page was still settling, so the click test
 # is repeated once on the button's current state. (An out-of-stock label or a blocking
 # overlay is a real answer and is not retried.)
@@ -228,7 +251,7 @@ class Checker:
             self._browser_users.pop(browser, None)
             if browser in self._retired_browsers:
                 playwright = self._retired_browsers.pop(browser)
-                logger.info("Closing retired browser now that its last check has finished")
+                logger.debug("Closing retired browser now that its last check has finished")
                 await self._close_browser(browser, playwright)
 
     async def _retire_current_browser(self):
@@ -285,11 +308,11 @@ class Checker:
         await self._reset_browser()
 
     def _button_is_visible(self, button):
-        logger.info("Checking button visibility")
+        logger.debug("Checking button visibility")
         if button.get("hidden"):
-            logger.info("Button is hidden due to 'hidden' attribute")
+            logger.debug("Button is hidden due to 'hidden' attribute")
             return False
-        logger.info("Button does not have 'hidden' attribute, assuming it is visible")
+        logger.debug("Button does not have 'hidden' attribute, assuming it is visible")
         return True
 
     def _find_out_of_stock_term(self, *parts):
@@ -348,7 +371,7 @@ class Checker:
         lowered = str(page_text or "").lower()
         matched_term = next((term for term in _PAGE_OUT_OF_STOCK_TERMS if term in lowered), None)
         if matched_term:
-            logger.info("Page text indicates out of stock: %s", matched_term)
+            logger.debug("Page text indicates out of stock: %s", matched_term)
         return matched_term
 
     async def _get_bot_check_signal(self, page, page_text=None):
@@ -365,8 +388,12 @@ class Checker:
             if page_text is None:
                 return None
 
-        combined_text = f"{title} {page_text}".lower()
-        return next((term for term in _BOT_CHECK_TERMS if term in combined_text), None)
+        title = str(title or "").lower()
+        body = str(page_text or "").lower()
+        return next(
+            (term for term in _BOT_CHECK_TITLE_TERMS if term in title),
+            next((term for term in _BOT_CHECK_TERMS if term in body), None),
+        )
 
     async def _handle_is_visible(self, handle):
         if not handle:
@@ -397,14 +424,14 @@ class Checker:
                 is_out_of_stock = await self._handle_indicates_out_of_stock(handle)
 
                 if is_visible and is_enabled and not is_out_of_stock:
-                    logger.info("Resolved active buy add-to-cart selector: %s", sel)
+                    logger.debug("Resolved active buy add-to-cart selector: %s", sel)
                     return sel, handle
 
                 if is_visible and (fallback_handle is None or not fallback_visible):
                     fallback_selector = sel
                     fallback_handle = handle
                     fallback_visible = True
-                    logger.info(
+                    logger.debug(
                         "Found visible cart candidate with fallback state: selector=%s enabled=%s out_of_stock=%s",
                         sel,
                         is_enabled,
@@ -416,7 +443,7 @@ class Checker:
                     fallback_handle = handle
 
         if fallback_handle:
-            logger.info(
+            logger.debug(
                 "No active buy button found; using fallback cart button selector: %s",
                 fallback_selector,
             )
@@ -466,7 +493,7 @@ class Checker:
 
             page = await context.new_page()
             await stealth.apply_stealth_async(page)
-            logger.info("Navigating to: %s", url)
+            logger.debug("Navigating to: %s", url)
             # Explicit 30-second navigation timeout so a stalled connection cannot
             # block the task indefinitely.
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -485,9 +512,9 @@ class Checker:
             # Target also applies dynamic content loading, so we wait for the button to appear and is clickable
             try:
                 await page.wait_for_selector(cart_selector_combined, timeout=10000)
-                logger.info("Add to cart button selector found on the page.")
+                logger.debug("Add to cart button selector found on the page.")
             except PlaywrightError:
-                logger.info("Timed out waiting for the add-to-cart button to appear")
+                logger.debug("Timed out waiting for the add-to-cart button to appear")
 
             # Target shows a bot-detection challenge ("Loading screen / Almost there...")
             # inside a floating UI portal overlay before revealing the real page state.
@@ -500,28 +527,28 @@ class Checker:
                 """)
                 bot_check_signals = ["loading screen", "almost there", "thank you for your patience", "loading content"]
                 if any(s in portal_text for s in bot_check_signals):
-                    logger.info("Target bot-check overlay detected; waiting for it to clear")
+                    logger.debug("Target bot-check overlay detected; waiting for it to clear")
                     try:
                         await page.wait_for_selector(".styles_overlay__AJMdo", state="hidden", timeout=8000)
-                        logger.info("Bot-check overlay cleared")
+                        logger.debug("Bot-check overlay cleared")
                         # After the challenge clears, Target re-renders the page and makes stock
                         # API calls.  Wait for network idle so the button reaches its final state.
                         try:
                             await page.wait_for_load_state("networkidle", timeout=5000)
-                            logger.info("Network idle reached after bot-check — stock state is final")
+                            logger.debug("Network idle reached after bot-check — stock state is final")
                         except (PlaywrightError, RuntimeError, asyncio.TimeoutError):
-                            logger.info("Network idle timeout after bot-check; proceeding")
+                            logger.debug("Network idle timeout after bot-check; proceeding")
                         # Re-wait for the shipping button in its final post-render state
                         try:
                             await page.wait_for_selector(cart_selector_combined, timeout=8000)
-                            logger.info("Shipping button confirmed present after bot-check re-render")
+                            logger.debug("Shipping button confirmed present after bot-check re-render")
                         except (PlaywrightError, RuntimeError, asyncio.TimeoutError):
-                            logger.info("Shipping button not found after bot-check re-render; using current state")
+                            logger.debug("Shipping button not found after bot-check re-render; using current state")
                     except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as overlay_e:
                         logger.warning("Bot-check overlay did not clear (bot likely blocked request): %s", overlay_e)
                         return None, None
             except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as bot_e:
-                logger.info("Bot-check overlay evaluation error: %s", bot_e)
+                logger.debug("Bot-check overlay evaluation error: %s", bot_e)
 
             # Resolve whichever known selector is present on the page.
             _, element_handle = await self._select_cart_button_handle(
@@ -568,7 +595,7 @@ class Checker:
                     )
                 except (PlaywrightError, RuntimeError) as diag_e:
                     logger.warning("Could not read button data-test values: %s", diag_e)
-                logger.info("Playwright could not find button element for clicking")
+                logger.debug("Playwright could not find button element for clicking")
             else:
                 # Read the button's details *before* the click test: a successful click
                 # can re-render the page (an "Added" state, a cart dialog), after which
@@ -586,7 +613,7 @@ class Checker:
                             page, cart_selectors
                         )
                     except (AttributeError, PlaywrightError, RuntimeError) as select_e:
-                        logger.info("Could not re-evaluate the cart button: %s", select_e)
+                        logger.debug("Could not re-evaluate the cart button: %s", select_e)
                         fresh_handle = None
                     if fresh_handle:
                         btn_info = await self._read_button_info(fresh_handle) or btn_info
@@ -594,14 +621,14 @@ class Checker:
                             # Hidden, disabled or an inconclusive click can be the page
                             # still settling; the button may be usable now, so test the
                             # button as it is now rather than report the stale result.
-                            logger.info(
+                            logger.debug(
                                 "Button was %s on the first try; re-running the click test",
                                 click_outcome,
                             )
                             click_ok, click_outcome = await self._click_test(page, fresh_handle)
                 click_inconclusive = click_outcome == "inconclusive"
 
-            logger.info("Button Click Check Result: %s", "Enabled" if click_ok else "Disabled or Not Found")
+            logger.debug("Button Click Check Result: %s", "Enabled" if click_ok else "Disabled or Not Found")
 
             if element_handle and btn_info is not None:
                 btn_info["click_inconclusive"] = click_inconclusive
@@ -621,20 +648,23 @@ class Checker:
         """
         try:
             if await self._handle_indicates_out_of_stock(handle):
-                logger.info("Button text indicates out-of-stock or alternative; skipping click test")
+                logger.debug("Button text indicates out-of-stock or alternative; skipping click test")
                 return False, "out_of_stock_text"
             if not await self._handle_is_visible(handle):
-                logger.info("Button is not visible; skipping click test")
+                logger.debug("Button is not visible; skipping click test")
                 return False, "hidden"
             if not await self._handle_is_enabled(handle):
-                logger.info("Button is not enabled; skipping click test")
+                logger.debug("Button is not enabled; skipping click test")
                 return False, "disabled"
-            await handle.click(timeout=3000)
-            logger.info("Normal Playwright click succeeded — button appears enabled")
+            # trial=True runs every check a real click would (attached, visible, stable,
+            # enabled, and not covered by an overlay that would take the click) but
+            # never clicks, so nothing is ever added to a cart.
+            await handle.click(timeout=3000, trial=True)
+            logger.debug("Trial click succeeded — button is usable")
             return True, "clicked"
         except (PlaywrightError, RuntimeError, asyncio.TimeoutError) as e:
             err_text = str(e)
-            logger.info("Normal Playwright click failed: %s", err_text)
+            logger.debug("Normal Playwright click failed: %s", err_text)
             if "intercepts pointer events" in err_text or "intercepting pointer events" in err_text:
                 # The floating UI portal overlay is Target's mechanism for blocking the
                 # button (e.g. item sold out, not available for shipping). The button
@@ -646,14 +676,14 @@ class Checker:
                         () => Array.from(document.querySelectorAll('[data-floating-ui-portal]'))
                                   .map(p => ({ id: p.id, text: p.textContent.trim().substring(0, 300) }))
                     """)
-                    logger.info("Floating UI portal(s) blocking button: %s", portal_info)
+                    logger.debug("Floating UI portal(s) blocking button: %s", portal_info)
                 except (PlaywrightError, RuntimeError) as portal_e:
-                    logger.info("Could not read the blocking overlay: %s", portal_e)
-                logger.info("Overlay persistently intercepts button after page load — treating button as unavailable")
+                    logger.debug("Could not read the blocking overlay: %s", portal_e)
+                logger.debug("Overlay persistently intercepts button after page load — treating button as unavailable")
                 return False, "overlay"
             # e.g. a click timeout or a detached element: this says nothing about
             # stock, so the result must not be reported as out of stock.
-            logger.info("Click failed for a reason other than overlay interception; result is inconclusive")
+            logger.debug("Click failed for a reason other than overlay interception; result is inconclusive")
             return False, "inconclusive"
 
     async def _read_button_info(self, handle):
@@ -674,7 +704,7 @@ class Checker:
         except (AttributeError, PlaywrightError, RuntimeError) as attr_e:
             logger.warning("Could not read button attributes from handle: %s", attr_e)
             return None
-        logger.info("Button attributes extracted: data-test=%r", info["data_test"])
+        logger.debug("Button attributes extracted: data-test=%r", info["data_test"])
         return info
 
     async def _get_target_cart_button_with_timeout(self, url, attempt_timeout_seconds):
@@ -695,23 +725,21 @@ class Checker:
                 f"get_target_cart_button exceeded {attempt_timeout_seconds}s for {url}"
             )
 
-    async def is_in_stock(self, url, max_attempts=3, retry_delay=3, attempt_timeout_seconds=None):
-        """Legacy API: return ``(in_stock, details)``."""
-        result = await self.check(
-            url,
-            max_attempts=max_attempts,
-            retry_delay=retry_delay,
-            attempt_timeout_seconds=attempt_timeout_seconds,
-        )
-        return result.status is StockStatus.IN_STOCK, result.details
-
-    async def check(self, url, max_attempts=3, retry_delay=3, attempt_timeout_seconds=None):
+    async def check(
+        self,
+        url,
+        max_attempts=3,
+        retry_delay=3,
+        attempt_timeout_seconds=None,
+        blocked_retry_delay=DEFAULT_BLOCKED_RETRY_DELAY,
+    ):
         """Return a four-state StockResult for ``url``.
 
         The status is decided directly from the check's outcome, never inferred from
         the wording of the details message. ``max_attempts`` is the total number of
         browser attempts (not retries after the first), with ``retry_delay`` seconds
-        between them.
+        between them after an error, or ``blocked_retry_delay`` seconds after a
+        bot-check page (retrying a challenge within seconds is usually blocked again).
         """
         # Retry on transient Playwright errors (e.g. "Target crashed", "Target page closed")
         # or a stalled attempt; each retry opens a fresh context on the shared browser.
@@ -726,12 +754,12 @@ class Checker:
                 )
                 if add_button is None and click_ok is None:
                     # Bot-check overlay was never cleared; retry after a delay
-                    logger.warning(
-                        "Bot-check blocked attempt %d/%d for %s; retrying in %ss…",
-                        attempt, max_attempts, url, retry_delay,
-                    )
                     if attempt < max_attempts:
-                        await asyncio.sleep(retry_delay)
+                        logger.warning(
+                            "Bot-check blocked attempt %d/%d for %s; retrying in %ss…",
+                            attempt, max_attempts, url, blocked_retry_delay,
+                        )
+                        await asyncio.sleep(blocked_retry_delay)
                         continue
                     else:
                         logger.error("All %d attempts blocked by bot-check for %s", max_attempts, url)
@@ -745,7 +773,7 @@ class Checker:
                     attempt, max_attempts, url, exc,
                 )
                 if attempt < max_attempts:
-                    logger.info("Retrying in %ss…", retry_delay)
+                    logger.debug("Retrying in %ss…", retry_delay)
                     await asyncio.sleep(retry_delay)
                 else:
                     logger.error("All %d attempts failed for %s", max_attempts, url)
@@ -757,23 +785,23 @@ class Checker:
         if add_button is not None and add_button.get("found") is False:
             term = add_button.get("page_stock_term")
             if term:
-                logger.info("No add-to-cart control and page says %r: out of stock", term)
+                logger.debug("No add-to-cart control and page says %r: out of stock", term)
                 return StockResult(
                     StockStatus.OUT_OF_STOCK,
                     f"No add-to-cart button found and the page says: {term}",
                 )
-            logger.info("No add-to-cart button and no clear out-of-stock message")
+            logger.debug("No add-to-cart button and no clear out-of-stock message")
             return StockResult(
                 StockStatus.UNKNOWN,
                 f"No clear stock indicators. Page text: {add_button.get('page_snippet') or '(empty)'}",
             )
 
         if add_button is not None:
-            logger.info("Add-to-cart button found, checking visibility and enabled state")
+            logger.debug("Add-to-cart button found, checking visibility and enabled state")
             is_visible = self._button_is_visible(add_button)
             btn_text = add_button["text"]
             aria_label = add_button["aria_label"]
-            logger.info(
+            logger.debug(
                 "Found add-to-cart button: class=%s, id=%r, data-test=%r, disabled=%s, hidden=%s",
                 add_button["class"],
                 add_button["id"],
@@ -782,30 +810,30 @@ class Checker:
                 not is_visible,
             )
             if self._button_indicates_out_of_stock(add_button):
-                logger.info("Add-to-cart button indicates out of stock or alternative: %r / %r", btn_text, aria_label)
+                logger.debug("Add-to-cart button indicates out of stock or alternative: %r / %r", btn_text, aria_label)
                 stock_signal = btn_text or aria_label or "out of stock"
                 return StockResult(
                     StockStatus.OUT_OF_STOCK,
                     f"Found button, but it indicates item is out of stock or alternative: {stock_signal}",
                 )
             if not click_ok and add_button.get("click_inconclusive"):
-                logger.info("Add-to-cart click failed for a non-stock reason; result unknown")
+                logger.debug("Add-to-cart click failed for a non-stock reason; result unknown")
                 return StockResult(
                     StockStatus.UNKNOWN,
                     "Found add-to-cart button, but the click test was inconclusive",
                 )
             if not click_ok:
-                logger.info("Add-to-cart button is disabled")
+                logger.debug("Add-to-cart button is disabled")
                 return StockResult(
                     StockStatus.OUT_OF_STOCK, "Found add-to-cart button, but it is disabled"
                 )
             if not is_visible:
-                logger.info("Add-to-cart button is hidden")
+                logger.debug("Add-to-cart button is hidden")
                 return StockResult(
                     StockStatus.OUT_OF_STOCK, "Found add-to-cart button, but it is not visible"
                 )
 
-            logger.info("Playwright click indicated the button is enabled: ITEM IS IN STOCK")
+            logger.debug("Playwright click indicated the button is enabled: ITEM IS IN STOCK")
             return StockResult(
                 StockStatus.IN_STOCK,
                 f"Found enabled add-to-cart button (click succeeded): {btn_text or aria_label}",
@@ -814,13 +842,13 @@ class Checker:
         if click_ok is True:
             # The button's details couldn't be read, but the click on it succeeded:
             # that is the in-stock signal, so don't throw it away.
-            logger.info("Add-to-cart click succeeded (button details unreadable): ITEM IS IN STOCK")
+            logger.debug("Add-to-cart click succeeded (button details unreadable): ITEM IS IN STOCK")
             return StockResult(
                 StockStatus.IN_STOCK,
                 "Found enabled add-to-cart button (click succeeded; button details could not be read)",
             )
 
-        logger.info("No add-to-cart button found")
+        logger.debug("No add-to-cart button found")
         return StockResult(
             StockStatus.UNKNOWN, "No clear stock indicators (the page could not be read)"
         )

@@ -106,6 +106,77 @@ def save_state(path, in_stock, last_alert_time):
 _failing_paths = set()
 
 
+class StateLockedError(RuntimeError):
+    """Another notifier process is already using this state file."""
+
+
+class StateLock:
+    """An exclusive OS lock on ``<state file>.lock`` for as long as the notifier runs.
+
+    Two notifiers sharing one state file would overwrite each other's state and send
+    every alert twice. The OS releases the lock when the process exits, even after a
+    crash or a kill, so a stale lock file never blocks a restart.
+    """
+
+    def __init__(self, state_path):
+        self.path = Path(str(state_path) + ".lock")
+        self._fd = None
+
+    def acquire(self):
+        """Take the lock, or raise StateLockedError if another process holds it."""
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            _lock_fd(fd)
+        except OSError:
+            os.close(fd)
+            raise StateLockedError(
+                f"Another copy of the notifier is already running with this state file "
+                f"(locked: {self.path}). Stop it first, or give this copy its own state_file."
+            ) from None
+        # Record who holds it, for anyone inspecting the file (informational only).
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        self._fd = fd
+        return self
+
+    def release(self):
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        try:
+            _unlock_fd(fd)
+        except OSError:
+            pass
+        os.close(fd)
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc_info):
+        self.release()
+
+
+if os.name == "nt":
+    import msvcrt
+
+    def _lock_fd(fd):
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # raises OSError if locked elsewhere
+
+    def _unlock_fd(fd):
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock_fd(fd):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises OSError if locked elsewhere
+
+    def _unlock_fd(fd):
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def _remove_quietly(path):
     """Delete a leftover temp file; ignore errors (it may not exist or still be locked)."""
     try:

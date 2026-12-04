@@ -7,11 +7,15 @@ import os
 import threading
 
 import notifier
+from state import StateLock, StateLockedError
 
 from checker import StockResult, StockStatus
-from config import build_product_list, load_config, parse_dotenv_line, validate_config
+from config import ConfigError, build_product_list, load_config, parse_dotenv_line, validate_config
 from notifier import (
     alert_retry_delay,
+    apply_logging_config,
+    cli,
+    jittered_interval,
     main,
     next_stock_state,
     parse_args,
@@ -190,6 +194,7 @@ async def _run_main(cfg, statuses, times, rounds, alert_error=None, alert_result
     with patch("notifier.load_config", return_value=cfg), \
          patch("notifier.Checker", return_value=checker), \
          patch("notifier.install_log_redaction"), \
+         patch("notifier.apply_logging_config"), \
          patch(
              "notifier.send_alerts",
              AsyncMock(side_effect=alert_error or (list(alert_results) if alert_results else None),
@@ -746,6 +751,179 @@ def test_validate_config_rejects_bad_webhook_url_without_echoing_it(webhook_url)
         validate_config({"webhook_url": webhook_url}, products)
     assert "SECRET" not in str(excinfo.value)
     assert "SEC" not in str(excinfo.value)
+
+
+async def test_test_alert_reports_failed_desktop_notification():
+    with patch("notifier.notify_webhook", MagicMock(return_value=True)), \
+         patch("notifier.notify_email", MagicMock(return_value=True)), \
+         patch("notifier.notify_desktop", MagicMock(return_value=False)):
+        assert await send_test_alert(TEST_CFG) is False
+
+
+async def test_main_sends_a_rounds_alerts_concurrently():
+    # Two products restock in the same round. Each delivery waits until both have
+    # started, which only completes if they run at the same time (one after the other
+    # would wait forever, so the test times out instead).
+    started = 0
+    both_started = asyncio.Event()
+
+    async def slow_send(**kwargs):
+        nonlocal started
+        started += 1
+        if started == 2:
+            both_started.set()
+        await both_started.wait()
+        return True
+
+    alerts, _ = await asyncio.wait_for(
+        _run_main(_cfg("a", "b"), {"a": [IN], "b": [IN]}, [0], rounds=1, alert_error=slow_send),
+        timeout=5,
+    )
+    assert alerts.await_count == 2
+
+
+async def test_main_logs_while_an_alert_waits_to_be_retried(caplog):
+    caplog.set_level("INFO", logger="notifier")
+    await _run_main(
+        _cfg("a", cooldown_minutes=0), {"a": [IN, IN]}, [0, 30], rounds=2, alert_results=[False]
+    )
+    assert "Alert for P-a still pending" in caplog.text
+    assert "next attempt in 30s" in caplog.text
+
+
+async def test_main_sleep_between_rounds_is_jittered():
+    with patch("notifier.random.random", return_value=1.0):
+        cfg = {**_cfg("a"), "interval_seconds": 100, "interval_jitter_percent": 10}
+        sleeps = []
+
+        async def record_sleep(seconds):
+            sleeps.append(seconds)
+            raise _StopLoop
+
+        checker = MagicMock(
+            check=AsyncMock(return_value=StockResult(OUT, "x")), aclose=AsyncMock()
+        )
+        with patch("notifier.load_config", return_value=cfg), \
+             patch("notifier.Checker", return_value=checker), \
+             patch("notifier.install_log_redaction"), \
+             patch("notifier.apply_logging_config"), \
+             patch("notifier.asyncio.sleep", side_effect=record_sleep):
+            with pytest.raises(_StopLoop):
+                await main()
+    assert sleeps == [pytest.approx(110)]
+
+
+def test_jittered_interval_stays_within_range():
+    assert jittered_interval(100, 0) == 100
+    assert jittered_interval(100, 15, rng=lambda: 0.0) == pytest.approx(85)
+    assert jittered_interval(100, 15, rng=lambda: 1.0) == pytest.approx(115)
+
+
+async def test_main_refuses_a_state_file_already_in_use(tmp_path):
+    state_file = str(tmp_path / "stock_state.json")
+    with StateLock(state_file):
+        with pytest.raises(StateLockedError):
+            await _run_main(_cfg("a", state_file=state_file), {"a": [IN]}, [0], rounds=1)
+    # Released by the other holder: runs normally (and releases it again on exit).
+    alerts, _ = await _run_main(_cfg("a", state_file=state_file), {"a": [IN]}, [0], rounds=1)
+    assert alerts.await_count == 1
+    with StateLock(state_file):
+        pass
+
+
+@pytest.mark.parametrize(
+    "error", [ConfigError("SMTP_PORT must be a whole number"), StateLockedError("Another copy")]
+)
+def test_cli_shows_user_errors_as_one_line(error, caplog):
+    with patch("notifier.configure_logging"), \
+         patch("notifier.main", new=MagicMock(side_effect=error)), \
+         patch("notifier.asyncio.run", side_effect=error):
+        assert cli([]) == 2
+    assert str(error) in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_cli_ctrl_c_stops_quietly(caplog):
+    caplog.set_level("INFO")
+    with patch("notifier.configure_logging"), \
+         patch("notifier.main", new=MagicMock()), \
+         patch("notifier.asyncio.run", side_effect=KeyboardInterrupt):
+        assert cli([]) == 130
+    assert "Stopped" in caplog.text
+
+
+def test_cli_test_alert_exit_codes():
+    for ok, code in ((True, 0), (False, 1)):
+        with patch("notifier.configure_logging"), \
+             patch("notifier.run_test_alert", new=MagicMock()), \
+             patch("notifier.asyncio.run", return_value=ok):
+            assert cli(["--test-alert"]) == code
+
+
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        (None, "not found"),
+        ("- just\n- a list\n", "must contain settings"),
+        ("products: [unclosed\n", "not valid YAML"),
+    ],
+)
+def test_load_config_reports_unusable_files_as_config_errors(tmp_path, content, message):
+    config_file = tmp_path / "config.yml"
+    if content is not None:
+        config_file.write_text(content, encoding="utf-8")
+    with pytest.raises(ConfigError, match=message):
+        load_config(str(config_file), str(tmp_path / ".env"))
+
+
+def test_apply_logging_config_sets_level_and_rotating_file(tmp_path):
+    import logging
+    from logging.handlers import RotatingFileHandler
+
+    root = logging.getLogger()
+    old_level, old_handlers = root.level, list(root.handlers)
+    log_file = tmp_path / "notifier.log"
+    try:
+        apply_logging_config({"log_level": "debug", "log_file": str(log_file)})
+        apply_logging_config({"log_level": "debug", "log_file": str(log_file)})  # no duplicate
+        added = [h for h in root.handlers if h not in old_handlers]
+        assert root.level == logging.DEBUG
+        assert len(added) == 1 and isinstance(added[0], RotatingFileHandler)
+        logging.getLogger("notifier").warning("hello file")
+        added[0].flush()
+        assert "hello file" in log_file.read_text(encoding="utf-8")
+    finally:
+        for handler in root.handlers[:]:
+            if handler not in old_handlers:
+                root.removeHandler(handler)
+                handler.close()
+        root.setLevel(old_level)
+
+
+def test_apply_logging_config_empty_log_file_adds_no_handler():
+    import logging
+
+    root = logging.getLogger()
+    old_level, old_handlers = root.level, list(root.handlers)
+    try:
+        apply_logging_config({"log_file": ""})
+        assert root.handlers == old_handlers
+    finally:
+        root.setLevel(old_level)
+
+
+@pytest.mark.parametrize(
+    "cfg, message",
+    [
+        ({"interval_jitter_percent": 80}, "interval_jitter_percent"),
+        ({"checker_blocked_retry_delay_seconds": -1}, "checker_blocked_retry_delay_seconds"),
+        ({"log_level": "LOUD"}, "log_level"),
+        ({"log_file": 5}, "log_file"),
+    ],
+)
+def test_validate_config_rejects_bad_new_settings(cfg, message):
+    with pytest.raises(ConfigError, match=message):
+        validate_config(cfg, [{"name": "E", "url": "https://www.target.com/p/x"}])
 
 
 def test_parse_args():

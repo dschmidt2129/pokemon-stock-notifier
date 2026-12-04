@@ -66,10 +66,20 @@ Developed and tested with Python 3.14.
    python notifier.py
    ```
 
-The config is validated at startup; a missing product `url`, a malformed product entry, an
-invalid number, a quoted `true`/`false`, or an incomplete or invalid email setting (such as a
-non-numeric `SMTP_PORT` or a misspelled `EMAIL_USE_TLS`) stops the program with an error
-explaining what to fix, instead of failing later when an alert is sent.
+The config is validated at startup; a missing or unreadable `config.yml`, a missing product
+`url`, a malformed product entry, an invalid number, a quoted `true`/`false`, or an
+incomplete or invalid email setting (such as a non-numeric `SMTP_PORT` or a misspelled
+`EMAIL_USE_TLS`) stops the program with a one-line error explaining what to fix, instead of
+failing later when an alert is sent.
+
+### Running
+
+- Stop the notifier with **Ctrl+C**; it closes the browser and exits quietly.
+- Only one copy can run per `state_file`. A second copy started with the same one exits
+  straight away with an error (two copies would overwrite each other's state and send
+  every alert twice). The lock is released when the process ends, even after a crash.
+- Exit codes: `0` normal end, `1` a [test alert](#testing-your-alerts) failed, `2` a config
+  problem or a second copy, `130` stopped with Ctrl+C.
 
 ## Configuration (`config.yml`)
 
@@ -77,16 +87,20 @@ explaining what to fix, instead of failing later when an alert is sent.
 | --- | --- | --- |
 | `products` | (required) | List of products, each a mapping with `name` and `url`. Each `url` must be unique and the full address copied from the browser (starting with `https://`). A product on a store other than Target or Walmart gets a startup warning, since its add-to-cart button won't be recognised. |
 | `interval_seconds` | `30` | Seconds to wait between rounds. A round checks every product, so the real time between checks of one product is this plus the round's duration. Very low values make blocking by the retailer more likely. |
+| `interval_jitter_percent` | `15` | Vary each wait randomly by up to this percentage (0–50), so checks don't arrive at perfectly regular times, an easy automation signal. `0` turns it off. |
 | `stock_notification_cooldown_minutes` | `5` | While a product stays in stock, re-send the alert after this many minutes. `0` means alert only once, when the product changes to in stock. |
 | `checker_attempt_timeout_seconds` | `45` | Hard limit for one browser check of one product. |
 | `checker_max_attempts` | `3` | Browser attempts per product per round before giving up (a crash, timeout or bot-check triggers another attempt). |
-| `checker_retry_delay_seconds` | `3` | Pause between those attempts. |
+| `checker_retry_delay_seconds` | `3` | Pause between those attempts after an error. |
+| `checker_blocked_retry_delay_seconds` | `15` | Pause before another attempt after a bot-check page; retrying a challenge within seconds is usually blocked again. |
 | `browser_concurrency` | `2` | How many products are checked at the same time. Each one opens its own browser context and renderer processes, so raise it only after measuring memory use. |
 | `notify_desktop` | `true` | Show a desktop notification. If that fails (e.g. no desktop session), the alert is printed to the console instead. |
 | `webhook_url` | `""` | Leave empty and set `WEBHOOK_URL` in `.env` instead, to keep it private. See [Webhook notifications](#webhook-notifications). |
 | `webhook_format` | `discord` | Payload format for `webhook_url`: `discord`, `slack`, or `json` (generic). Not case-sensitive. |
 | `user_agent` | `""` | User-Agent for the browser. Empty uses a desktop Chrome User-Agent with the installed Chromium's version, so it matches what the browser reports elsewhere. A custom value should claim the same Chrome version, or it is an easy bot signal. |
-| `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. |
+| `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. Only one running notifier can use a state file at a time (see [Running](#running)). |
+| `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. At `INFO` each check is one line; `DEBUG` adds the checker's step-by-step detail (buttons found, click test, timings) for diagnosing detection problems. |
+| `log_file` | `notifier.log` | Also write the log to this file, rotated at about 1 MB with 3 old copies kept (`notifier.log.1` …). `""` logs to the console only. Git-ignored; webhook URLs are masked in it too. |
 
 `config.yml`, `.env` and a relative `state_file` are always looked up in the project folder
 (next to `notifier.py`), so the notifier can be started from any folder, a scheduled task
@@ -200,9 +214,14 @@ An alert that reaches neither the webhook nor email isn't counted as sent: it is
 (also after a restart) until it gets through, even with a cooldown of `0`. Retries back
 off so a permanently broken channel (for example a deleted webhook) isn't hammered: the
 first retry is 1 minute after the failure, then 2, 4, 8 and 16 minutes, then every 30
-minutes. Each attempt logs an error and, if enabled, shows the desktop popup again. If the
+minutes. Each attempt logs an error and, if enabled, shows the desktop popup again; rounds
+in between log that the alert is still pending and when the next attempt is. If the
 product goes out of stock in the meantime, the pending retry is dropped; a later restock
 is alerted straight away.
+
+When several products restock in the same round, their alerts are sent at the same time,
+so one slow delivery (a Discord rate-limit wait, a slow mail server) doesn't delay the
+others.
 
 ## Testing your alerts
 
@@ -213,11 +232,11 @@ python notifier.py --test-alert
 ```
 
 This loads and validates the config as usual, sends one message through **each** configured
-channel (both the webhook and email, not email only as a fallback), logs which ones worked,
-and exits. The message is titled "TEST ALERT (not a restock)", says nothing has come into
+channel (both the webhook and email, not email only as a fallback), logs which ones worked
+(including whether the desktop popup could be shown), and exits. The message is titled "TEST ALERT (not a restock)", says nothing has come into
 stock and links no product; your `EMAIL_BODY` template isn't used for it. So anyone else on
-`EMAIL_TO` or in the Discord channel can't mistake it for a real restock. The exit code is `0` if every configured webhook/email channel
-succeeded and `1` otherwise. Nothing is checked or saved to the state file.
+`EMAIL_TO` or in the Discord channel can't mistake it for a real restock. The exit code is `0` if every configured channel (desktop,
+webhook, email) succeeded and `1` otherwise. Nothing is checked or saved to the state file.
 
 ## Running the tests
 
@@ -238,8 +257,11 @@ and `pytest-cov` (`setup.cfg` turns on a coverage report for every run).
 - Detection relies on heuristics: known add-to-cart button selectors and out-of-stock phrases
   in `checker.py`. Retailers change their pages, so these may need updating; the checker logs
   the button attributes it finds when no known selector matches.
-- To decide whether the add-to-cart button is usable, the checker **clicks it** in a
-  throwaway browser session.
-- The checker reduces obvious automation signals (it uses `playwright-stealth` and hides the
-  `navigator.webdriver` flag) but does not solve CAPTCHAs or other challenges. When a
-  challenge page such as "Robot or human?" is detected, the result is `blocked`.
+- To decide whether the add-to-cart button is usable, the checker runs a **trial click**:
+  every check a real click makes (visible, enabled, not covered by an overlay) without
+  actually clicking, so nothing is ever added to a cart.
+- The checker reduces obvious automation signals (it uses `playwright-stealth`, hides the
+  `navigator.webdriver` flag, sends a User-Agent matching the real browser version and your
+  OS, and varies the time between rounds) but does not solve CAPTCHAs or other challenges.
+  When a challenge page such as "Robot or human?" is detected, the result is `blocked`. A
+  "protected by reCAPTCHA" notice on a normal page doesn't count.

@@ -2,9 +2,12 @@ import argparse
 import asyncio
 import logging
 import math
+import os
+import random
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from logging.handlers import RotatingFileHandler
 
 from backends import (
     build_webhook_payload,
@@ -13,23 +16,62 @@ from backends import (
     notify_email,
     notify_webhook,
 )
-from checker import Checker, StockStatus
+from checker import DEFAULT_BLOCKED_RETRY_DELAY, Checker, StockStatus
 from config import (
+    DEFAULT_LOG_FILE,
     DEFAULT_STATE_FILE,
+    ConfigError,
     build_product_list,
     load_config,
     resolve_path,
     validate_config,
 )
-from state import load_state, save_state
+from state import StateLock, StateLockedError, load_state, save_state
 
 logger = logging.getLogger(__name__)
+
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+LOG_FILE_MAX_BYTES = 1_000_000
+LOG_FILE_BACKUPS = 3
+DEFAULT_JITTER_PERCENT = 15
 
 
 def configure_logging(level=logging.INFO):
     """Set up console logging. Called by the entry point only, so importing this module
     (e.g. from tests or another script) never changes the importer's logging setup."""
-    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(level=level, format=LOG_FORMAT)
+
+
+def apply_logging_config(cfg):
+    """Apply the log_level and log_file settings once the config is loaded.
+
+    The log file rotates at about 1 MB, keeping 3 old files, so a notifier left running
+    for weeks keeps a history of alerts and errors without filling the disk. Webhook
+    URLs are masked in it like everywhere else (install_log_redaction works per record).
+    """
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, str(cfg.get("log_level") or "INFO").upper()))
+    log_file = cfg.get("log_file", DEFAULT_LOG_FILE)
+    if not log_file:
+        return
+    path = os.path.abspath(resolve_path(log_file))
+    if any(getattr(handler, "baseFilename", None) == path for handler in root.handlers):
+        return  # already logging there
+    handler = RotatingFileHandler(
+        path, maxBytes=LOG_FILE_MAX_BYTES, backupCount=LOG_FILE_BACKUPS, encoding="utf-8", delay=True
+    )
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    root.addHandler(handler)
+
+
+def jittered_interval(interval, percent, rng=None):
+    """``interval`` varied randomly by up to ±``percent``%, so rounds don't start at
+    perfectly regular times (an easy automation signal for the retailer). ``rng``
+    returns a float in [0, 1); random.random by default."""
+    if not percent:
+        return interval
+    spread = interval * percent / 100
+    return interval - spread + 2 * spread * (rng or random.random)()
 
 
 class _KeepUnknownPlaceholders(dict):
@@ -252,7 +294,7 @@ async def send_test_alert(cfg):
     fallback), so each can be checked. The message says plainly that it is a test and
     links no product, and the EMAIL_BODY template (which says "back in stock") is not
     used, so nobody receiving it can mistake it for a real restock.
-    Returns True if every configured webhook/email channel succeeded.
+    Returns True if every configured channel (desktop, webhook, email) succeeded.
     """
     channels = alert_channels(cfg)
     title = TEST_ALERT_TITLE
@@ -287,8 +329,14 @@ async def send_test_alert(cfg):
         logger.info("Test alert: email not configured (set SMTP_SERVER etc. in .env)")
 
     if desktop_task is not None:
-        await desktop_task
-        logger.info("Test alert: desktop notification sent (check your screen)")
+        if await desktop_task:
+            logger.info("Test alert: desktop notification shown (check your screen)")
+        else:
+            all_ok = False
+            logger.error(
+                "Test alert: desktop notification FAILED; the alert was printed to the "
+                "console instead (see the error above)"
+            )
     else:
         logger.info("Test alert: desktop notifications are off (notify_desktop: false)")
 
@@ -304,6 +352,7 @@ async def run_test_alert():
     cfg = load_config()
     products = build_product_list(cfg)
     validate_config(cfg, products)
+    apply_logging_config(cfg)
     install_log_redaction([cfg.get("webhook_url")])
     return await send_test_alert(cfg)
 
@@ -325,7 +374,9 @@ async def main():
     cfg = load_config()
     products = build_product_list(cfg)
     validate_config(cfg, products)
+    apply_logging_config(cfg)
     interval = cfg.get("interval_seconds", 30)
+    jitter_percent = cfg.get("interval_jitter_percent", DEFAULT_JITTER_PERCENT)
     channels = alert_channels(cfg)
     # Mask the webhook URL in every log line from here on, including third-party
     # library logs (urllib3 logs request paths at DEBUG level) and tracebacks.
@@ -350,8 +401,6 @@ async def main():
     if state_file:
         state_file = str(resolve_path(state_file))
     urls = [product["url"] for product in products]
-    last_in_stock, last_notification_time = load_state(state_file, urls)
-    saved_state = (dict(last_in_stock), dict(last_notification_time))
     # Back-off for alerts that couldn't be delivered: consecutive failures per URL and
     # the earliest time the next attempt may be made. Kept in memory only, so a restart
     # retries straight away.
@@ -370,7 +419,13 @@ async def main():
     # batches of max_concurrent, plus a little slack for context setup/teardown.
     max_attempts = cfg.get("checker_max_attempts", 3)
     retry_delay = cfg.get("checker_retry_delay_seconds", 3)
-    worst_case_per_check = max_attempts * checker_attempt_timeout + (max_attempts - 1) * retry_delay
+    blocked_retry_delay = cfg.get(
+        "checker_blocked_retry_delay_seconds", DEFAULT_BLOCKED_RETRY_DELAY
+    )
+    worst_case_per_check = (
+        max_attempts * checker_attempt_timeout
+        + (max_attempts - 1) * max(retry_delay, blocked_retry_delay)
+    )
     batches = math.ceil(len(products) / max_concurrent)
     per_round_timeout = batches * worst_case_per_check + 30
     round_number = 0
@@ -379,13 +434,39 @@ async def main():
         async with semaphore:
             try:
                 result = await checker.check(
-                    product["url"], max_attempts=max_attempts, retry_delay=retry_delay
+                    product["url"],
+                    max_attempts=max_attempts,
+                    retry_delay=retry_delay,
+                    blocked_retry_delay=blocked_retry_delay,
                 )
                 return product, result, None
             except Exception as exc:  # noqa: BLE001 - isolate failures per product
                 return product, None, exc
 
+    async def _deliver(product, result):
+        """send_alerts for one product; False (never an exception) if it failed."""
+        try:
+            return await send_alerts(
+                name=product["name"],
+                url=product["url"],
+                details=result.details,
+                desktop=desktop,
+                webhook_url=webhook,
+                webhook_format=webhook_format,
+                email_cfg=email_cfg,
+                email_enabled=email_enabled,
+            )
+        except Exception:  # one failed alert must not stop the loop
+            logger.exception("Sending notifications failed for %s", product["name"])
+            return False
+
+    # Only one notifier may use a state file at a time (two would overwrite each
+    # other's state and send every alert twice).
+    state_lock = StateLock(state_file).acquire() if state_file else None
     try:
+        last_in_stock, last_notification_time = load_state(state_file, urls)
+        saved_state = (dict(last_in_stock), dict(last_notification_time))
+
         while True:
             # Cap each round so a hung check cannot block the loop forever, and rotate
             # the order so the same products aren't always the ones cut off.
@@ -394,6 +475,7 @@ async def main():
             )
             round_number += 1
 
+            pending_alerts = []  # (product, result, now) to send once all are processed
             for product, result, exc in results:
                 url = product["url"]
                 name = product["name"]
@@ -416,66 +498,85 @@ async def main():
                     alert_failures[url] = 0
                     alert_retry_at[url] = 0.0
 
-                alert_undelivered = False
                 wants_alert = should_alert(
                     result.status, last_in_stock[url], last_notification_time[url], now, cooldown_seconds
                 )
                 if wants_alert and now < alert_retry_at[url]:
                     # An earlier attempt failed and its back-off hasn't passed yet. Keep the
                     # state unchanged so the alert is still pending for a later round.
-                    alert_undelivered = True
-                elif wants_alert:
+                    logger.info(
+                        "Alert for %s still pending after a failed delivery; next attempt in %ds",
+                        name,
+                        math.ceil(alert_retry_at[url] - now),
+                    )
+                    continue
+                if wants_alert:
                     logger.info("In stock! %s", name)
-                    delivered = False
-                    try:
-                        delivered = await send_alerts(
-                            name=name,
-                            url=url,
-                            details=result.details,
-                            desktop=desktop,
-                            webhook_url=webhook,
-                            webhook_format=webhook_format,
-                            email_cfg=email_cfg,
-                            email_enabled=email_enabled,
-                        )
-                    except Exception:  # one failed alert must not stop the loop
-                        logger.exception("Sending notifications failed for %s", name)
-                    if delivered:
-                        last_notification_time[url] = now
-                        alert_failures[url] = 0
-                        alert_retry_at[url] = 0.0
-                    else:
-                        # Don't record it as alerted: leave the remembered state and alert
-                        # time unchanged so should_alert() fires again later, even with a
-                        # cooldown of 0 (otherwise this restock would be missed). Retry
-                        # after a growing delay rather than every round.
-                        alert_undelivered = True
-                        alert_failures[url] += 1
-                        delay = alert_retry_delay(alert_failures[url])
-                        alert_retry_at[url] = now + delay
-                        logger.warning(
-                            "Alert for %s not delivered (attempt %d); retrying in %ds",
-                            name,
-                            alert_failures[url],
-                            delay,
-                        )
+                    # The state is updated once delivery is known (below).
+                    pending_alerts.append((product, result, now))
+                    continue
+                last_in_stock[url] = next_stock_state(result.status, last_in_stock[url])
 
-                if not alert_undelivered:
+            # Send this round's alerts at the same time, so one slow delivery (a Discord
+            # rate-limit wait, a slow mail server) doesn't hold up the others.
+            deliveries = await asyncio.gather(
+                *(_deliver(product, result) for product, result, _ in pending_alerts)
+            )
+            for (product, result, now), delivered in zip(pending_alerts, deliveries):
+                url = product["url"]
+                if delivered:
+                    last_notification_time[url] = now
                     last_in_stock[url] = next_stock_state(result.status, last_in_stock[url])
+                    alert_failures[url] = 0
+                    alert_retry_at[url] = 0.0
+                else:
+                    # Don't record it as alerted: leave the remembered state and alert
+                    # time unchanged so should_alert() fires again later, even with a
+                    # cooldown of 0 (otherwise this restock would be missed). Retry
+                    # after a growing delay rather than every round.
+                    alert_failures[url] += 1
+                    delay = alert_retry_delay(alert_failures[url])
+                    alert_retry_at[url] = now + delay
+                    logger.warning(
+                        "Alert for %s not delivered (attempt %d); retrying in %ds",
+                        product["name"],
+                        alert_failures[url],
+                        delay,
+                    )
 
             current_state = (last_in_stock, last_notification_time)
             if current_state != saved_state and save_state(state_file, *current_state):
                 saved_state = (dict(last_in_stock), dict(last_notification_time))
 
-            await asyncio.sleep(interval)
+            await asyncio.sleep(jittered_interval(interval, jitter_percent))
     finally:
         _shutdown_desktop_notifications()
         await checker.aclose()
+        if state_lock is not None:
+            state_lock.release()
+
+
+def cli(argv=None):
+    """Command-line entry point. Returns the process exit code.
+
+    Problems the user has to fix (config errors, a second running copy) are shown as
+    one clear line rather than a traceback, and Ctrl+C stops quietly. Anything else is
+    an unexpected failure and keeps its traceback.
+    """
+    args = parse_args(argv)
+    configure_logging()
+    try:
+        if args.test_alert:
+            return 0 if asyncio.run(run_test_alert()) else 1
+        asyncio.run(main())
+        return 0
+    except (ConfigError, StateLockedError) as exc:
+        logger.error("%s", exc)
+        return 2
+    except KeyboardInterrupt:
+        logger.info("Stopped")
+        return 130
 
 
 if __name__ == "__main__":
-    args = parse_args()
-    configure_logging()
-    if args.test_alert:
-        sys.exit(0 if asyncio.run(run_test_alert()) else 1)
-    asyncio.run(main())
+    sys.exit(cli())

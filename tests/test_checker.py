@@ -46,6 +46,36 @@ class TestCheckerInit:
         assert "Chrome/143.0.0.0 " in ua
         assert "Headless" not in ua
 
+    @pytest.mark.parametrize(
+        "platform, expected",
+        [
+            ("win32", "Windows NT 10.0"),
+            ("darwin", "Macintosh"),
+            ("linux", "X11; Linux"),
+            ("freebsd14", "X11; Linux"),  # unknown OS: a common desktop value
+        ],
+    )
+    def test_default_user_agent_matches_the_os(self, platform, expected):
+        assert expected in default_user_agent("143.0.1.2", platform=platform)
+
+    async def test_trial_click_never_really_clicks(self):
+        handle = _clickable_handle()
+        (_, click_ok), _ = await _run_page_check(_fake_page([handle]))
+        assert click_ok is True
+        assert handle.click.await_args.kwargs["trial"] is True
+
+    async def test_recaptcha_notice_on_a_product_page_is_not_a_bot_check(self):
+        page = MagicMock()
+        page.title = AsyncMock(return_value="Pokemon Booster Bundle : Target")
+        page.evaluate = AsyncMock(return_value="Add to cart. This site is protected by reCAPTCHA.")
+        assert await Checker()._get_bot_check_signal(page) is None
+
+    async def test_captcha_in_the_page_title_is_a_bot_check(self):
+        page = MagicMock()
+        page.title = AsyncMock(return_value="CAPTCHA required")
+        page.evaluate = AsyncMock(return_value="")
+        assert await Checker()._get_bot_check_signal(page) == "captcha"
+
     @pytest.mark.parametrize("version", [None, "", "garbage", MagicMock()])
     def test_default_user_agent_falls_back_for_unreadable_version(self, version):
         assert "Chrome/" in default_user_agent(version)
@@ -361,24 +391,24 @@ class TestRequestBlocking:
         assert _should_block_request(self._request("https://www.target.com/a.png", "image")) is True
 
 
-class TestIsInStock:
+class TestCheckResults:
     def _checker(self, result):
         checker = Checker()
         checker._get_target_cart_button_with_timeout = AsyncMock(return_value=result)
         return checker
 
     async def test_in_stock_when_click_succeeds(self):
-        in_stock, details = await self._checker((_button(), True)).is_in_stock(URL)
-        assert in_stock is True
-        assert "click succeeded" in details
+        result = await self._checker((_button(), True)).check(URL)
+        assert result.status is StockStatus.IN_STOCK
+        assert "click succeeded" in result.details
 
     async def test_in_stock_when_click_succeeds_but_details_unreadable(self):
-        in_stock, details = await self._checker((None, True)).is_in_stock(URL)
-        assert in_stock is True
-        assert "click succeeded" in details
+        result = await self._checker((None, True)).check(URL)
+        assert result.status is StockStatus.IN_STOCK
+        assert "click succeeded" in result.details
 
     @pytest.mark.parametrize(
-        "result, expected",
+        "outcome, expected",
         [
             ((_button(), False), "disabled"),
             ((_button(hidden=True), True), "not visible"),
@@ -386,23 +416,31 @@ class TestIsInStock:
             ((None, False), "No clear stock indicators"),
         ],
     )
-    async def test_non_buy_states(self, result, expected):
-        checker = self._checker(result)
-        in_stock, details = await checker.is_in_stock(URL)
-        assert in_stock is False
-        assert expected in details
+    async def test_non_buy_states(self, outcome, expected):
+        result = await self._checker(outcome).check(URL)
+        assert result.status is not StockStatus.IN_STOCK
+        assert expected in result.details
 
-    async def test_retries_bot_checks_and_can_succeed(self):
+    async def test_retries_bot_checks_after_the_longer_blocked_delay(self):
         checker = Checker()
         checker._get_target_cart_button_with_timeout = AsyncMock(
             side_effect=[(None, None), (None, None), (_button(), True)]
         )
         with patch("checker.asyncio.sleep", new_callable=AsyncMock) as sleep:
-            in_stock, _ = await checker.is_in_stock(URL, retry_delay=7)
-        assert in_stock is True
+            result = await checker.check(URL, retry_delay=7, blocked_retry_delay=20)
+        assert result.status is StockStatus.IN_STOCK
         assert checker._get_target_cart_button_with_timeout.await_count == 3
         assert sleep.await_count == 2
-        sleep.assert_awaited_with(7)
+        sleep.assert_awaited_with(20)  # not the 7s used after an ordinary error
+
+    async def test_blocked_retry_delay_defaults_to_15_seconds(self):
+        checker = Checker()
+        checker._get_target_cart_button_with_timeout = AsyncMock(
+            side_effect=[(None, None), (_button(), True)]
+        )
+        with patch("checker.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            await checker.check(URL)
+        sleep.assert_awaited_once_with(15)
 
     async def test_returns_error_after_retry_exhaustion(self):
         checker = Checker()
@@ -410,15 +448,15 @@ class TestIsInStock:
             side_effect=TimeoutError("timed out")
         )
         with patch("checker.asyncio.sleep", new_callable=AsyncMock):
-            in_stock, details = await checker.is_in_stock(URL, max_attempts=2, retry_delay=0)
-        assert in_stock is False
-        assert "2 attempts" in details
-        assert "timed out" in details
+            result = await checker.check(URL, max_attempts=2, retry_delay=0)
+        assert result.status is StockStatus.UNKNOWN
+        assert "2 attempts" in result.details
+        assert "timed out" in result.details
 
     async def test_uses_instance_timeout_default(self):
         checker = Checker(attempt_timeout_seconds=17)
         checker._get_target_cart_button_with_timeout = AsyncMock(return_value=(_button(), True))
-        await checker.is_in_stock(URL, max_attempts=1)
+        await checker.check(URL, max_attempts=1)
         assert checker._get_target_cart_button_with_timeout.await_args.args[1] == 17
 
 

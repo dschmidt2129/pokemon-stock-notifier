@@ -32,6 +32,8 @@ _desktop_failure_state = {"logged": False}
 
 
 def notify_desktop(title, message):
+    """Show a desktop notification. Returns True if it was shown, False if it failed
+    and the alert was printed to the console instead."""
     try:
         from plyer import notification
 
@@ -55,6 +57,8 @@ def notify_desktop(title, message):
             logger.warning("Desktop notification failed (%s: %s)", type(exc).__name__, exc)
         # Intentional console output: this *is* the notification when the desktop one fails.
         print(f"NOTIFICATION: {title} - {message}")
+        return False
+    return True
 
 
 def build_webhook_payload(fmt, title, details, url, product):
