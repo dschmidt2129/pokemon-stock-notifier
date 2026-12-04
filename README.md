@@ -84,6 +84,10 @@ what to fix.
 | `user_agent` | `""` | User-Agent for the browser and for the fallback HTTP request. Empty uses a built-in desktop Chrome User-Agent. |
 | `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. |
 
+`config.yml`, `.env` and a relative `state_file` are always looked up in the project folder
+(next to `notifier.py`), so the notifier can be started from any folder, a scheduled task
+or a shortcut.
+
 `check_delay_seconds`, from older versions, never had any effect and has been removed; if
 it's still in your `config.yml`, a warning at startup says it can be deleted.
 
@@ -177,6 +181,10 @@ counts as a failure. If the webhook fails (network error, error response, or a r
 that doesn't clear), the alert is sent by [email](#email-notifications) instead, when email
 is configured.
 Otherwise the failure is logged as an error; the notifier keeps running either way.
+
+An alert that reaches neither the webhook nor email isn't counted as sent: it is retried on
+the next round (and after a restart) until it gets through, even with a cooldown of `0`.
+While it keeps failing, the desktop popup, if enabled, repeats each round.
 
 ## Running the tests
 

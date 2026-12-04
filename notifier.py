@@ -12,7 +12,13 @@ from backends import (
     notify_webhook,
 )
 from checker import Checker, StockStatus
-from config import DEFAULT_STATE_FILE, build_product_list, load_config, validate_config
+from config import (
+    DEFAULT_STATE_FILE,
+    build_product_list,
+    load_config,
+    resolve_path,
+    validate_config,
+)
 from state import load_state, save_state
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -62,6 +68,12 @@ async def send_alerts(
     The desktop notification is started in the background and *not* awaited: plyer
     holds its thread for the notification's 10-second display time, and waiting for it
     would delay every following product's Discord/email alert by 10 seconds.
+
+    Returns True if the alert was delivered. When a webhook or email is configured,
+    that means one of them succeeded (the desktop popup alone doesn't count, since
+    you may not be at the computer). With neither configured, the desktop popup is
+    the only channel, so the alert counts as delivered. A False result tells the
+    caller to try again on the next round.
     """
     title = f"{name} In Stock"
     message = f"{details} -- {url}"
@@ -72,21 +84,26 @@ async def send_alerts(
             )
         )
 
+    if not webhook_url and not email_enabled:
+        return True
+
     if webhook_url:
         payload = build_webhook_payload(webhook_format, title, details, url, name)
         if await asyncio.to_thread(notify_webhook, webhook_url, payload):
-            return
+            return True
         if not email_enabled:
             logger.error(
                 "Webhook failed for %s and no email is configured; the remote alert was not delivered",
                 name,
             )
-            return
+            return False
         logger.warning("Webhook failed for %s; sending the alert by email instead", name)
 
-    if email_enabled:
-        body = render_email_body((email_cfg or {}).get("body", ""), name, url)
-        await asyncio.to_thread(notify_email, email_cfg, title, message, body)
+    body = render_email_body((email_cfg or {}).get("body", ""), name, url)
+    if await asyncio.to_thread(notify_email, email_cfg, title, message, body):
+        return True
+    logger.error("The alert for %s could not be delivered by webhook or email", name)
+    return False
 
 
 # Desktop notifications get their own small thread pool. plyer holds a thread for the
@@ -208,6 +225,8 @@ async def main():
     # Restore what was in stock and when it was last alerted, so a restart doesn't
     # re-alert everything that is in stock (an empty state_file disables this).
     state_file = cfg.get("state_file", DEFAULT_STATE_FILE)
+    if state_file:
+        state_file = str(resolve_path(state_file))
     urls = [product["url"] for product in products]
     last_in_stock, last_notification_time = load_state(state_file, urls)
     saved_state = (dict(last_in_stock), dict(last_notification_time))
@@ -265,12 +284,14 @@ async def main():
                 )
                 now = time.time()
 
+                alert_undelivered = False
                 if should_alert(
                     result.status, last_in_stock[url], last_notification_time[url], now, cooldown_seconds
                 ):
                     logger.info("In stock! %s", name)
+                    delivered = False
                     try:
-                        await send_alerts(
+                        delivered = await send_alerts(
                             name=name,
                             url=url,
                             details=result.details,
@@ -282,9 +303,17 @@ async def main():
                         )
                     except Exception:  # noqa: BLE001 - one failed alert must not stop the loop
                         logger.exception("Sending notifications failed for %s", name)
-                    last_notification_time[url] = now
+                    if delivered:
+                        last_notification_time[url] = now
+                    else:
+                        # Don't record it as alerted: leave the remembered state and alert
+                        # time unchanged so should_alert() fires again next round, even
+                        # with a cooldown of 0 (otherwise this restock would be missed).
+                        alert_undelivered = True
+                        logger.warning("Alert for %s not delivered; retrying next round", name)
 
-                last_in_stock[url] = next_stock_state(result.status, last_in_stock[url])
+                if not alert_undelivered:
+                    last_in_stock[url] = next_stock_state(result.status, last_in_stock[url])
 
             current_state = (last_in_stock, last_notification_time)
             if current_state != saved_state and save_state(state_file, *current_state):

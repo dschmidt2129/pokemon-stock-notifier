@@ -20,6 +20,9 @@ EMAIL_ENV_KEYS = (
     "EMAIL_USE_SSL",
 )
 WEBHOOK_ENV_KEYS = ("WEBHOOK_URL", "WEBHOOK_FORMAT")
+# The project folder: relative paths for config.yml, .env and the state file are
+# resolved against this, not the current working directory.
+PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_STATE_FILE = "stock_state.json"
 # Settings that used to exist but never did anything; warned about, otherwise ignored.
 _REMOVED_KEYS = ("check_delay_seconds",)
@@ -137,7 +140,20 @@ def load_webhook_env_config(path=".env"):
     return webhook_cfg
 
 
+def resolve_path(path):
+    """Return ``path`` as an absolute path, treating a relative one as relative to the
+    project folder (where notifier.py lives) rather than the current working directory.
+
+    This lets the notifier be started from anywhere (another folder, a scheduled task,
+    a shortcut) and still find its config.yml, .env and state file.
+    """
+    path = Path(path)
+    return path if path.is_absolute() else PROJECT_DIR / path
+
+
 def load_config(path="config.yml", env_path=".env"):
+    path = resolve_path(path)
+    env_path = resolve_path(env_path)
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
 

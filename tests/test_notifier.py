@@ -153,7 +153,7 @@ class _StopLoop(Exception):
     pass
 
 
-async def _run_main(cfg, statuses, times, rounds, alert_error=None):
+async def _run_main(cfg, statuses, times, rounds, alert_error=None, alert_results=None):
     """Run notifier.main() for ``rounds`` rounds with a fake checker.
 
     ``statuses`` maps product URL to the list of results per round (a StockStatus, or an
@@ -186,7 +186,11 @@ async def _run_main(cfg, statuses, times, rounds, alert_error=None):
     with patch("notifier.load_config", return_value=cfg), \
          patch("notifier.Checker", return_value=checker), \
          patch("notifier.install_log_redaction"), \
-         patch("notifier.send_alerts", AsyncMock(side_effect=alert_error)) as alerts, \
+         patch(
+             "notifier.send_alerts",
+             AsyncMock(side_effect=alert_error or (list(alert_results) if alert_results else None),
+                       return_value=True),
+         ) as alerts, \
          patch("notifier.time.time", side_effect=clock), \
          patch("notifier.asyncio.sleep", side_effect=fake_sleep):
         with pytest.raises(_StopLoop):
@@ -261,6 +265,26 @@ async def test_main_one_failing_product_does_not_stop_others():
     assert alerts.await_args.kwargs["name"] == "P-good"
 
 
+async def test_main_retries_undelivered_alert_even_with_cooldown_zero():
+    # Round 1: delivery fails (e.g. network down). Round 2: retried and delivered.
+    # Round 3: still in stock with cooldown 0, so no further alert.
+    cfg = _cfg("a", cooldown_minutes=0)
+    alerts, _ = await _run_main(
+        cfg, {"a": [IN, IN, IN]}, [0, 60, 120], rounds=3, alert_results=[False, True]
+    )
+    assert alerts.await_count == 2
+
+
+async def test_main_undelivered_alert_is_not_saved_as_alerted(tmp_path):
+    state_file = str(tmp_path / "stock_state.json")
+    cfg = _cfg("a", cooldown_minutes=0, state_file=state_file)
+    await _run_main(cfg, {"a": [IN]}, [100], rounds=1, alert_results=[False])
+
+    # After a restart, the never-delivered alert is sent.
+    alerts, _ = await _run_main(cfg, {"a": [IN]}, [200], rounds=1)
+    assert alerts.await_count == 1
+
+
 async def test_main_failed_alert_does_not_stop_the_loop():
     # Every alert raises; the loop must keep going and alert again on the next restock.
     alerts, _ = await _run_main(
@@ -305,6 +329,31 @@ async def test_send_alerts_emails_when_no_webhook_configured():
 async def test_send_alerts_webhook_failure_without_email_does_not_raise():
     webhook, email = await _send(webhook_ok=False, email_enabled=False)
     email.assert_not_called()
+
+
+async def _delivered(*, webhook_ok=None, email_ok=None, webhook_url="https://hook", email_enabled=True):
+    with patch("notifier.notify_webhook", MagicMock(return_value=webhook_ok)), \
+         patch("notifier.notify_email", MagicMock(return_value=email_ok)):
+        return await send_alerts(
+            name="ETB", url="u", details="d",
+            webhook_url=webhook_url, email_cfg=EMAIL_CFG, email_enabled=email_enabled,
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"webhook_ok": True}, True),
+        ({"webhook_ok": False, "email_ok": True}, True),
+        ({"webhook_ok": False, "email_ok": False}, False),
+        ({"webhook_ok": False, "email_enabled": False}, False),
+        ({"webhook_url": "", "email_ok": True}, True),
+        ({"webhook_url": "", "email_ok": False}, False),
+        ({"webhook_url": "", "email_enabled": False}, True),  # desktop-only setup
+    ],
+)
+async def test_send_alerts_reports_delivery(kwargs, expected):
+    assert await _delivered(**kwargs) is expected
 
 
 @pytest.mark.parametrize(
@@ -383,6 +432,32 @@ def test_validate_config_rejects_boolean_numbers(key):
     products = [{"name": "Example", "url": "https://example.com"}]
     with pytest.raises(ValueError, match=key):
         validate_config({key: True}, products)
+
+
+def test_resolve_path_uses_project_folder_not_working_directory(tmp_path, monkeypatch):
+    import config
+
+    monkeypatch.chdir(tmp_path)
+    assert config.resolve_path("config.yml") == config.PROJECT_DIR / "config.yml"
+    assert config.resolve_path(str(tmp_path / "x.json")) == tmp_path / "x.json"  # absolute kept
+
+
+def test_load_config_works_when_started_from_another_folder(tmp_path, monkeypatch):
+    import config
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "config.yml").write_text("products:\n  - name: E\n    url: https://e.com\n", encoding="utf-8")
+    (project / ".env").write_text("WEBHOOK_URL=https://hook.example/x\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(config, "PROJECT_DIR", project)
+
+    cfg = load_config()  # default relative paths
+
+    assert cfg["products"][0]["url"] == "https://e.com"
+    assert cfg["webhook_url"] == "https://hook.example/x"  # .env found too
 
 
 def test_removed_setting_is_warned_about_not_rejected(tmp_path, caplog):
