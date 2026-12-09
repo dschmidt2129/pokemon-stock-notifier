@@ -7,9 +7,20 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import async_playwright
-from playwright_stealth import Stealth
+# Playwright is optional: it is only needed for products on stores other than Target
+# (requirements-browser.txt). Without it this module still imports, so Target-only setups
+# run on machines Playwright doesn't support (e.g. a 32-bit Raspberry Pi); starting the
+# browser then raises BrowserUnavailableError with install instructions.
+try:
+    from playwright.async_api import Error as PlaywrightError
+    from playwright.async_api import async_playwright
+    from playwright_stealth import Stealth
+except ImportError:
+    class PlaywrightError(Exception):
+        """Stand-in so the `except PlaywrightError` clauses work without Playwright."""
+
+    async_playwright = None
+    Stealth = None
 
 from stores import host_matches, hostname
 
@@ -162,7 +173,13 @@ def default_user_agent(browser_version=None, platform=None):
     return _USER_AGENT_TEMPLATE.format(platform=ua_platform, major=major)
 
 logger = logging.getLogger(__name__)
-stealth = Stealth()
+stealth = Stealth() if Stealth is not None else None
+
+_PLAYWRIGHT_MISSING_MESSAGE = (
+    "Playwright isn't installed, and it is needed for products on stores other than "
+    "Target. With the venv active, run: python -m pip install -r requirements-browser.txt "
+    "and then: python -m playwright install chromium (or list only Target products)"
+)
 
 
 _SNIPPET_LENGTH = 200
@@ -262,6 +279,8 @@ class Checker:
         cancelled (e.g. Chromium not installed, crash on start, attempt timeout), the
         driver just started is stopped, so a failed start never leaves a process behind.
         """
+        if async_playwright is None or stealth is None:
+            raise BrowserUnavailableError(_PLAYWRIGHT_MISSING_MESSAGE)
         playwright = await async_playwright().start()
         try:
             browser = await self._start_chromium(playwright)
@@ -388,6 +407,8 @@ class Checker:
         """
         try:
             browser = await asyncio.wait_for(self._acquire_browser(), timeout=timeout)
+        except BrowserUnavailableError:
+            raise  # already explains what to install
         except Exception as exc:  # every launch failure gets the same advice
             text = str(exc)
             if "Executable doesn't exist" in text or "playwright install" in text:

@@ -815,6 +815,13 @@ class TestBrowserRecovery:
                 await checker.start()
         driver.stop.assert_awaited_once()
 
+    async def test_start_without_playwright_says_to_install_the_browser_requirements(self):
+        checker = Checker()
+        with patch("checker.async_playwright", None):
+            with pytest.raises(BrowserUnavailableError, match=r"^Playwright isn't installed.*requirements-browser\.txt"):
+                await checker.start()
+        assert checker._browser is None and checker._playwright is None
+
     async def test_start_reports_other_launch_failures(self):
         driver = MagicMock(stop=AsyncMock())
         driver.chromium.launch = AsyncMock(side_effect=PlaywrightError("spawn EACCES\nmore detail"))

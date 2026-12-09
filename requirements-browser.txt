@@ -1,0 +1,8 @@
+# Runtime dependencies including the browser checker, needed for products on stores other
+# than Target (e.g. Walmart). After installing, run: python -m playwright install chromium
+# Playwright has no build for 32-bit ARM (e.g. Raspberry Pi Zero W); use requirements.txt
+# there and list only Target products.
+-r requirements.txt
+playwright>=1.61.0
+# checker.py uses the 2.x API (playwright_stealth.Stealth).
+playwright-stealth>=2.0.3,<3

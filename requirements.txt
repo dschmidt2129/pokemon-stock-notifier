@@ -1,4 +1,6 @@
-# Runtime dependencies. For tests and development, install requirements-dev.txt instead.
+# Runtime dependencies for Target-only setups (Target is checked through its stock API).
+# Products on other stores (e.g. Walmart) are checked in a browser: install
+# requirements-browser.txt instead. For tests and development, install requirements-dev.txt.
 # Minimum versions: the security floors for requests/urllib3/idna come from the
 # vulnerability-remediation update; the rest are the versions this project is tested with.
 requests>=2.33.0
@@ -6,6 +8,3 @@ urllib3>=2.8.0
 idna>=3.15
 pyyaml>=6.0.3
 plyer>=2.1.0
-playwright>=1.61.0
-# checker.py uses the 2.x API (playwright_stealth.Stealth).
-playwright-stealth>=2.0.3,<3

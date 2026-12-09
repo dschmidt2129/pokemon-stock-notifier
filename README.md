@@ -34,11 +34,22 @@ Developed and tested with Python 3.14.
    `Activate.ps1` ("running scripts is disabled"), run
    `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, then activate again.
 
-2. Install the Python dependencies:
+2. Install the Python dependencies. If you watch products on stores other than Target
+   (e.g. Walmart), install the browser checker too:
+
+   ```bash
+   python -m pip install -r requirements-browser.txt
+   ```
+
+   If you only watch Target products, the lighter set is enough. Use this on machines
+   Playwright doesn't support, such as a Raspberry Pi Zero W (32-bit ARM), and skip step 3:
 
    ```bash
    python -m pip install -r requirements.txt
    ```
+
+   On a headless machine (no desktop), also set `notify_desktop: false` in `config.yml`
+   and use a [webhook](#webhook-notifications) or [email](#email-notifications).
 
 3. Download the Chromium browser that Playwright drives. It is only used for products on
    stores other than Target, but the notifier won't start such a product without it. This
@@ -97,7 +108,8 @@ the closest valid name.
   If it can't start (most often because it isn't
   installed for the current Playwright version), the notifier exits straight away and
   says to run `python -m playwright install chromium`, instead of reporting every product
-  as `unknown`.
+  as `unknown`. If Playwright itself isn't installed (only `requirements.txt` was), it
+  says to install `requirements-browser.txt`.
 - The shared Chromium browser is replaced with a fresh one every 4 hours, so a notifier
   left running for days doesn't slowly grow in memory. Checks in progress finish on the
   old browser first.
