@@ -1,6 +1,4 @@
-# Runtime dependencies for Target-only setups (Target is checked through its stock API).
-# Products on other stores (e.g. Walmart) are checked in a browser: install
-# requirements-browser.txt instead. For tests and development, install requirements-dev.txt.
+# Runtime dependencies. For tests and development, install requirements-dev.txt.
 # Minimum versions: the security floors for requests/urllib3/idna come from the
 # vulnerability-remediation update; the rest are the versions this project is tested with.
 requests>=2.33.0

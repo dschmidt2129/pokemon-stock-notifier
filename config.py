@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 import yaml
 
 from backends import WEBHOOK_FORMATS, email_is_encrypted, parse_recipients
-from stores import host_matches, hostname, is_target_url, tcin_from_url
+from stores import is_target_url, tcin_from_url
 
 EMAIL_ENV_KEYS = (
     "SMTP_SERVER",
@@ -29,17 +29,6 @@ WEBHOOK_ENV_KEYS = ("WEBHOOK_URL", "WEBHOOK_FORMAT")
 # resolved against this, not the current working directory.
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_STATE_FILE = "stock_state.json"
-# Stores the notifier knows how to check: Target through its stock API (target_api.py),
-# Walmart through its add-to-cart button (checker.py).
-SUPPORTED_STORE_DOMAINS = ("target.com", "walmart.com")
-# Supported stores whose detection is known not to work reliably yet, with the reason.
-UNRELIABLE_STORE_DOMAINS = {
-    "walmart.com": (
-        "Walmart detection isn't working reliably yet (because of how Walmart loads its "
-        "pages), so this product will usually come back 'unknown' and may never be "
-        "reported in stock"
-    ),
-}
 
 # Every setting config.yml may contain, for the "unknown setting" warning.
 KNOWN_SETTINGS = (
@@ -47,7 +36,6 @@ KNOWN_SETTINGS = (
     "interval_seconds",
     "interval_jitter_percent",
     "stock_notification_cooldown_minutes",
-    "checker_attempt_timeout_seconds",
     "checker_max_attempts",
     "checker_retry_delay_seconds",
     "checker_blocked_retry_delay_seconds",
@@ -76,8 +64,8 @@ KNOWN_EMAIL_SETTINGS = (
     "ca_file",
 )
 KNOWN_PRODUCT_SETTINGS = ("name", "url")
-# Settings that used to exist but never did anything; warned about, otherwise ignored.
-_REMOVED_KEYS = ("check_delay_seconds",)
+# Settings that used to exist; warned about, otherwise ignored.
+_REMOVED_KEYS = ("check_delay_seconds", "checker_attempt_timeout_seconds")
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +258,8 @@ def load_config(path="config.yml", env_path=".env"):
         if key in cfg:
             logger.warning("%s in %s no longer has any effect; it can be removed", key, path)
     warn_unknown_settings(cfg, path)
+    # A setting with no value (`interval_seconds:`) reads as None: use its default.
+    cfg = {key: value for key, value in cfg.items() if value is not None}
     if cfg.get("webhook_url"):
         logger.warning(
             "webhook_url is set in %s, which is tracked by git; move it to WEBHOOK_URL in "
@@ -315,19 +305,14 @@ def warn_unknown_settings(cfg, path="config.yml"):
 
     Without this, ``notify_dekstop: false`` or ``interval_second: 120`` would silently
     do nothing and the default would apply. Checked: top-level settings, the ``email``
-    section and each product entry. Legacy product keys (``*_url``, used only when
-    there is no ``products`` list) are allowed.
+    section and each product entry.
     """
-    has_product_list = bool(cfg.get("products"))
     for key in cfg:
         if key in KNOWN_SETTINGS or key in _REMOVED_KEYS:
             continue
-        if not has_product_list and str(key).endswith("_url"):
-            continue  # an old-style product entry (see build_product_list)
-        hint = _did_you_mean(key, KNOWN_SETTINGS)
-        if not hint and str(key).endswith("_url"):
-            hint = "; old-style *_url products are ignored when a products list is present"
-        logger.warning("Unknown setting %r in %s is ignored%s", key, path, hint)
+        logger.warning(
+            "Unknown setting %r in %s is ignored%s", key, path, _did_you_mean(key, KNOWN_SETTINGS)
+        )
 
     email_cfg = cfg.get("email")
     if isinstance(email_cfg, dict):
@@ -355,41 +340,23 @@ def warn_unknown_settings(cfg, path="config.yml"):
                     )
 
 
-# Top-level keys ending in "_url" that are settings, not legacy product URLs.
-_NON_PRODUCT_URL_KEYS = {"webhook_url"}
-
-
 def build_product_list(cfg):
-    products = cfg.get("products")
-    if products:
-        if not isinstance(products, list):
-            raise ConfigError("The 'products' config section must be a list")
-        product_list = []
-        for index, product in enumerate(products, start=1):
-            if not isinstance(product, dict):
-                raise ConfigError(
-                    f"Product entry #{index} must be a mapping with 'name' and 'url': {product!r}"
-                )
-            # Keep entries without a URL so validate_config can report them
-            # instead of silently dropping a misconfigured product.
-            # Always text: YAML reads `name: 151` (a Pokémon set) as a number, which
-            # would break joining the names for the combined desktop popup.
-            name = product.get("name") or product.get("url") or f"product #{index}"
-            product_list.append({"name": str(name), "url": product.get("url")})
-        return product_list
-
-    fallback = []
-    for key, value in cfg.items():
-        if (
-            isinstance(key, str)
-            and key.endswith("_url")
-            and key not in _NON_PRODUCT_URL_KEYS
-            and isinstance(value, str)
-            and value.strip()
-        ):
-            fallback.append({"name": key, "url": value})
-
-    return fallback
+    products = cfg.get("products") or []
+    if not isinstance(products, list):
+        raise ConfigError("The 'products' config section must be a list")
+    product_list = []
+    for index, product in enumerate(products, start=1):
+        if not isinstance(product, dict):
+            raise ConfigError(
+                f"Product entry #{index} must be a mapping with 'name' and 'url': {product!r}"
+            )
+        # Keep entries without a URL so validate_config can report them
+        # instead of silently dropping a misconfigured product.
+        # Always text: YAML reads `name: 151` (a Pokémon set) as a number, which
+        # would break joining the names for the combined desktop popup.
+        name = product.get("name") or product.get("url") or f"product #{index}"
+        product_list.append({"name": str(name), "url": product.get("url")})
+    return product_list
 
 
 def _is_web_url(value):
@@ -419,21 +386,10 @@ def validate_config(cfg, products):
                 f"Product {product.get('name')!r} has an invalid url {url!r}: use the full "
                 "address from the browser, starting with https://"
             )
-        host = hostname(url)
-        unreliable = next(
-            (reason for domain, reason in UNRELIABLE_STORE_DOMAINS.items()
-             if host_matches(host, domain)),
-            None,
-        )
-        if unreliable:
-            logger.warning("Product %r: %s", product.get("name"), unreliable)
-        elif not any(host_matches(host, domain) for domain in SUPPORTED_STORE_DOMAINS):
-            logger.warning(
-                "Product %r is on %s, which isn't a supported store (%s); its add-to-cart "
-                "button probably won't be recognised, so it may never be reported in stock",
-                product.get("name"),
-                host,
-                ", ".join(SUPPORTED_STORE_DOMAINS),
+        if not is_target_url(url):
+            raise ConfigError(
+                f"Product {product.get('name')!r} is not on target.com ({url}); only Target "
+                "products can be checked"
             )
         # Stock state is tracked per URL, so two entries with the same URL would
         # silently share it (one alert for both). Make the mistake visible instead.
@@ -443,7 +399,7 @@ def validate_config(cfg, products):
                 "each product needs a unique url"
             )
         seen_urls[url] = product.get("name")
-        if is_target_url(url) and not tcin_from_url(url):
+        if not tcin_from_url(url):
             raise ConfigError(
                 f"Product {product.get('name')!r} has a Target url without the product "
                 "number (the /-/A-12345678 part at the end); copy the full address from "
@@ -455,7 +411,7 @@ def validate_config(cfg, products):
         (_is_int(store_id) and store_id > 0) or (isinstance(store_id, str) and store_id.isdigit())
     ):
         raise ConfigError("target_store_id must be a Target store number, such as 1972")
-    if store_id is None and any(is_target_url(product["url"]) for product in products):
+    if store_id is None:
         raise ConfigError(
             "target_store_id is missing: Target products are checked through Target's stock "
             "API, which needs the store whose pickup stock to check. Find your store on "
@@ -496,11 +452,6 @@ def validate_config(cfg, products):
             raise ConfigError(
                 "stock_notification_cooldown_minutes must be a non-negative integer"
             )
-
-    if cfg.get("checker_attempt_timeout_seconds") is not None:
-        attempt_timeout = cfg["checker_attempt_timeout_seconds"]
-        if not _is_int(attempt_timeout) or attempt_timeout <= 0:
-            raise ConfigError("checker_attempt_timeout_seconds must be a positive integer")
 
     if cfg.get("browser_concurrency") is not None:
         browser_concurrency = cfg["browser_concurrency"]

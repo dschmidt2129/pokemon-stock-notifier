@@ -1,5 +1,5 @@
-"""Which store a product URL belongs to. No third-party imports, so config.py can use it
-without loading the browser or HTTP libraries."""
+"""Recognising Target product URLs. No third-party imports, so config.py can use it
+without loading the HTTP libraries."""
 
 import re
 from urllib.parse import urlparse

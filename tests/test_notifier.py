@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import notifier
-from checker import BrowserUnavailableError, StockResult, StockStatus
+from checker import StockResult, StockStatus
 from config import (
     ConfigError,
     build_product_list,
@@ -101,26 +101,10 @@ async def test_run_round_cancels_and_names_unfinished_checks(caplog):
     assert "Hung" in caplog.text and "Fast" not in caplog.text
 
 
-async def test_send_alerts_does_not_wait_for_desktop_notification():
-    release_desktop = threading.Event()
-
-    def slow_desktop(title, message):  # plyer blocks for the notification's display time
-        release_desktop.wait(5)
-
-    with patch("notifier.notify_desktop", side_effect=slow_desktop), \
-         patch("notifier.notify_webhook", MagicMock(return_value=True)) as webhook:
-        await asyncio.wait_for(
-            send_alerts(name="ETB", url="u", details="d", desktop=True, webhook_url="https://hook"),
-            timeout=2,
-        )
-    webhook.assert_called_once()  # Discord went out without waiting for the desktop popup
-    release_desktop.set()
-
-
 async def test_desktop_notifications_run_on_their_own_thread_pool():
     thread_names = []
     with patch("notifier.notify_desktop", side_effect=lambda t, m: thread_names.append(threading.current_thread().name)):
-        await send_alerts(name="ETB", url="u", details="d", desktop=True)
+        notifier._show_desktop_popup("ETB", "d")
         await asyncio.gather(*notifier._background_tasks)
     assert thread_names and thread_names[0].startswith("desktop-notify")
 
@@ -130,13 +114,12 @@ async def test_burst_of_slow_desktop_popups_does_not_delay_webhooks():
     with patch("notifier.notify_desktop", side_effect=lambda t, m: release.wait(5)), \
          patch("notifier.notify_webhook", MagicMock(return_value=True)) as webhook:
         # More simultaneous popups than the shared default pool usually has threads.
-        burst = 40
-        for i in range(burst):
-            await asyncio.wait_for(
-                send_alerts(name=f"P{i}", url="u", details="d", desktop=True, webhook_url="https://hook"),
-                timeout=2,
-            )
-        assert webhook.call_count == burst
+        for i in range(40):
+            notifier._show_desktop_popup(f"P{i}", "d")
+        await asyncio.wait_for(
+            send_alerts(name="ETB", url="u", details="d", webhook_url="https://hook"), timeout=2
+        )
+        webhook.assert_called_once()
         release.set()
     notifier._shutdown_desktop_notifications()
 
@@ -151,7 +134,7 @@ async def test_shutdown_drops_queued_popups_and_allows_a_fresh_pool():
 
     with patch("notifier.notify_desktop", side_effect=popup):
         for i in range(5):
-            await send_alerts(name=f"P{i}", url="u", details="d", desktop=True)
+            notifier._show_desktop_popup(f"P{i}", "d")
         await asyncio.sleep(0.1)
         notifier._shutdown_desktop_notifications()
         release.set()
@@ -195,7 +178,7 @@ async def _run_main(
             raise outcome
         return StockResult(outcome, f"{outcome.value} details")
 
-    checker = MagicMock(check=AsyncMock(side_effect=check), aclose=AsyncMock(), start=AsyncMock())
+    checker = MagicMock(check=AsyncMock(side_effect=check))
     rounds_done = 0
 
     # time.time is one function shared by every module (notifier, state, ...), so the
@@ -212,7 +195,7 @@ async def _run_main(
             raise _StopLoop
 
     with patch("notifier.load_config", return_value=cfg), \
-         patch("notifier.Checker", return_value=checker), \
+         patch("notifier.TargetApiChecker", return_value=checker) as checker_class, \
          patch("notifier.install_log_redaction"), \
          patch("notifier.apply_logging_config"), \
          _temp_instance_lock(lock_name), \
@@ -226,16 +209,13 @@ async def _run_main(
          patch("notifier.asyncio.sleep", side_effect=fake_sleep):
         with pytest.raises(_StopLoop):
             await main()
+    checker_class.assert_called_once_with(1972, user_agent=None)
     return alerts, checker
 
 
 def _url(key):
-    """A valid product URL for the short test key ``key`` ("a", "good", ...).
-
-    Not a Target URL: Target products go to the stock API checker, and these tests
-    drive the main loop through the (faked) browser checker.
-    """
-    return f"https://shop.example.com/p/{key}"
+    """A valid product URL for the short test key ``key`` ("a", "good", ...)."""
+    return f"https://www.target.com/p/{key}/-/A-1"
 
 
 # A Target product URL that passes validation, and a config with the store id that
@@ -250,10 +230,17 @@ def _with_store(cfg):
 def _cfg(*keys, cooldown_minutes=1, state_file=""):
     return {
         "products": [{"name": f"P-{key}", "url": _url(key)} for key in keys],
+        "target_store_id": 1972,
         "stock_notification_cooldown_minutes": cooldown_minutes,
         "notify_desktop": False,
         "state_file": state_file,  # "" = don't persist (never write into the repo)
     }
+
+
+def _cfg_without_cooldown(*keys):
+    cfg = _cfg(*keys)
+    del cfg["stock_notification_cooldown_minutes"]
+    return cfg
 
 
 async def test_main_restart_does_not_realert_within_cooldown(tmp_path):
@@ -293,7 +280,7 @@ async def test_main_alerts_on_change_cooldown_and_restock():
     # r5: unknown keeps "in stock"; r6: still inside cooldown; r8: restock after
     # out-of-stock alerts immediately even within the cooldown.
     assert alerts.await_count == 3
-    checker.aclose.assert_awaited_once()
+    checker.close.assert_called_once()
 
 
 async def test_main_cooldown_zero_alerts_only_once_per_restock():
@@ -453,7 +440,7 @@ def _write_config(tmp_path, config_extra="", env_text=""):
     config_file = tmp_path / "config.yml"
     env_file = tmp_path / ".env"
     config_file.write_text(
-        "products:\n  - name: E\n    url: https://e.com\n" + config_extra, encoding="utf-8"
+        "products:\n  - name: E\n    url: https://www.target.com/p/x/-/A-1\n" + config_extra, encoding="utf-8"
     )
     env_file.write_text(env_text, encoding="utf-8")
     return str(config_file), str(env_file)
@@ -491,7 +478,7 @@ def test_environment_variable_overrides_dotenv_webhook(tmp_path, monkeypatch):
 def test_environment_variables_override_dotenv(tmp_path, monkeypatch):
     config_file = tmp_path / "config.yml"
     env_file = tmp_path / ".env"
-    config_file.write_text("products:\n  - name: E\n    url: https://e.com\n", encoding="utf-8")
+    config_file.write_text("products:\n  - name: E\n    url: https://www.target.com/p/x/-/A-1\n", encoding="utf-8")
     env_file.write_text("SMTP_SERVER=from-dotenv\n", encoding="utf-8")
     monkeypatch.setenv("SMTP_SERVER", "from-environment")
 
@@ -501,12 +488,12 @@ def test_environment_variables_override_dotenv(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "key", ["interval_seconds", "browser_concurrency", "checker_attempt_timeout_seconds"]
+    "key", ["interval_seconds", "browser_concurrency"]
 )
 def test_validate_config_rejects_boolean_numbers(key):
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError, match=key):
-        validate_config({key: True}, products)
+        validate_config(_with_store({key: True}), products)
 
 
 def test_resolve_path_uses_project_folder_not_working_directory(tmp_path, monkeypatch):
@@ -522,7 +509,7 @@ def test_load_config_works_when_started_from_another_folder(tmp_path, monkeypatc
 
     project = tmp_path / "project"
     project.mkdir()
-    (project / "config.yml").write_text("products:\n  - name: E\n    url: https://e.com\n", encoding="utf-8")
+    (project / "config.yml").write_text("products:\n  - name: E\n    url: https://www.target.com/p/x/-/A-1\n", encoding="utf-8")
     (project / ".env").write_text("WEBHOOK_URL=https://hook.example/x\n", encoding="utf-8")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -531,7 +518,7 @@ def test_load_config_works_when_started_from_another_folder(tmp_path, monkeypatc
 
     cfg = load_config()  # default relative paths
 
-    assert cfg["products"][0]["url"] == "https://e.com"
+    assert cfg["products"][0]["url"] == "https://www.target.com/p/x/-/A-1"
     assert cfg["webhook_url"] == "https://hook.example/x"  # .env found too
 
 
@@ -539,12 +526,12 @@ def test_removed_setting_is_warned_about_not_rejected(tmp_path, caplog):
     config_file, env_file = _write_config(tmp_path, "check_delay_seconds: 0\n")
     with caplog.at_level("WARNING"):
         cfg = load_config(config_file, env_file)
-    validate_config(cfg, build_product_list(cfg))  # still a valid config
+    validate_config(_with_store(cfg), build_product_list(cfg))  # still a valid config
     assert "check_delay_seconds" in caplog.text and "no longer has any effect" in caplog.text
 
 
 def test_validate_config_rejects_duplicate_product_urls():
-    products = [{"name": "A", "url": "https://t.com/x"}, {"name": "B", "url": "https://t.com/x"}]
+    products = [{"name": "A", "url": TARGET_URL}, {"name": "B", "url": TARGET_URL}]
     with pytest.raises(ValueError, match="'A' and 'B' have the same url"):
         validate_config({}, products)
 
@@ -558,9 +545,9 @@ def test_validate_config_rejects_duplicate_product_urls():
     ],
 )
 def test_validate_config_rejects_bad_retry_settings(cfg, message):
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError, match=message):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
 
 def test_dotenv_is_read_once_per_load(tmp_path):
@@ -588,17 +575,6 @@ async def test_main_passes_configured_retry_settings_to_checker():
     assert kwargs["max_attempts"] == 5 and kwargs["retry_delay"] == 1
 
 
-async def test_main_default_attempt_timeout_fits_the_checks_own_waits():
-    # Stops at the lock, right after the Checker is created.
-    with patch("notifier.Checker", return_value=MagicMock()) as checker_class, \
-         patch("notifier.load_config", return_value=_cfg("a")), \
-         patch("notifier.apply_logging_config"), \
-         patch("notifier.install_log_redaction"), \
-         patch("notifier.StateLock", side_effect=_StopLoop), pytest.raises(_StopLoop):
-        await main()
-    assert checker_class.call_args.kwargs["attempt_timeout_seconds"] == 75
-
-
 async def test_main_cuts_short_webhook_retry_waits_when_it_stops():
     import backends
 
@@ -607,26 +583,26 @@ async def test_main_cuts_short_webhook_retry_waits_when_it_stops():
 
 
 def test_validate_config_rejects_non_string_state_file():
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError, match="state_file"):
-        validate_config({"state_file": 5}, products)
+        validate_config(_with_store({"state_file": 5}), products)
 
 
 def test_validate_config_rejects_unknown_webhook_format():
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError, match="webhook_format"):
-        validate_config({"webhook_format": "teams"}, products)
+        validate_config(_with_store({"webhook_format": "teams"}), products)
 
 
 def test_load_config_accepts_webhook_format_in_any_case(tmp_path):
     config_file = tmp_path / "config.yml"
     config_file.write_text(
-        "products:\n  - name: Example\n    url: https://example.com\nwebhook_format: \" Slack \"\n",
+        "products:\n  - name: Example\n    url: https://www.target.com/p/x/-/A-1\nwebhook_format: \" Slack \"\n",
         encoding="utf-8",
     )
     cfg = load_config(str(config_file), str(tmp_path / ".env"))
     assert cfg["webhook_format"] == "slack"
-    validate_config(cfg, build_product_list(cfg))
+    validate_config(_with_store(cfg), build_product_list(cfg))
 
 
 @pytest.mark.parametrize(
@@ -638,15 +614,15 @@ def test_load_config_accepts_webhook_format_in_any_case(tmp_path):
     ],
 )
 def test_validate_config_rejects_wrong_setting_types(cfg, message):
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError, match=message):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
 
 def test_validate_config_never_echoes_the_webhook_url():
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError) as excinfo:
-        validate_config({"webhook_url": {"secret": "TOKEN"}}, products)
+        validate_config(_with_store({"webhook_url": {"secret": "TOKEN"}}), products)
     assert "TOKEN" not in str(excinfo.value)
 
 
@@ -657,7 +633,7 @@ def _email_env(tmp_path, extra):
         encoding="utf-8",
     )
     config_file = tmp_path / "config.yml"
-    config_file.write_text("products:\n  - name: E\n    url: https://example.com\n", encoding="utf-8")
+    config_file.write_text("products:\n  - name: E\n    url: https://www.target.com/p/x/-/A-1\n", encoding="utf-8")
     cfg = load_config(str(config_file), str(env_file))
     return cfg, build_product_list(cfg)
 
@@ -679,7 +655,7 @@ def _email_env(tmp_path, extra):
 def test_validate_config_rejects_bad_email_settings_at_startup(tmp_path, extra, message):
     cfg, products = _email_env(tmp_path, extra)
     with pytest.raises(ValueError, match=message):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
 
 @pytest.mark.parametrize(
@@ -694,7 +670,7 @@ def test_validate_config_rejects_bad_email_settings_at_startup(tmp_path, extra, 
 )
 def test_validate_config_accepts_good_or_empty_email_settings(tmp_path, extra):
     cfg, products = _email_env(tmp_path, extra)
-    validate_config(cfg, products)
+    validate_config(_with_store(cfg), products)
     assert cfg["email"].get("smtp_port") != ""  # empty means "use the default"
 
 
@@ -702,19 +678,19 @@ def test_email_ca_file_is_resolved_and_validated(tmp_path):
     import certifi
 
     cfg, products = _email_env(tmp_path, f"EMAIL_CA_FILE={certifi.where()}\n")
-    validate_config(cfg, products)  # a real certificate bundle loads fine
+    validate_config(_with_store(cfg), products)  # a real certificate bundle loads fine
 
     cfg, products = _email_env(tmp_path, "EMAIL_CA_FILE=missing-cert.pem\n")
     assert cfg["email"]["ca_file"].endswith("missing-cert.pem")
     assert os.path.isabs(cfg["email"]["ca_file"])  # relative to the project folder
     with pytest.raises(ValueError, match="EMAIL_CA_FILE"):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
     not_a_cert = tmp_path / "not-a-cert.pem"
     not_a_cert.write_text("hello", encoding="utf-8")
     cfg, products = _email_env(tmp_path, f"EMAIL_CA_FILE={not_a_cert}\n")
     with pytest.raises(ValueError, match="EMAIL_CA_FILE"):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
 
 TEST_CFG = {
@@ -782,14 +758,6 @@ def test_validate_config_rejects_incomplete_product_url(url):
         validate_config({}, [{"name": "Example", "url": url}])
 
 
-def test_validate_config_warns_about_unsupported_store(caplog):
-    validate_config({}, [{"name": "Shop", "url": "https://www.bestbuy.com/site/x"}])
-    assert "isn't a supported store" in caplog.text
-    caplog.clear()
-    validate_config(_with_store({}), [{"name": "T", "url": TARGET_URL}])
-    assert caplog.text == ""
-
-
 @pytest.mark.parametrize(
     "webhook_url",
     ["discord.com/api/webhooks/1/SECRET", "https://", "https://discord.com/api/webhooks/1/SEC RET",
@@ -851,10 +819,10 @@ async def test_main_sleep_between_rounds_is_jittered():
             raise _StopLoop
 
         checker = MagicMock(
-            check=AsyncMock(return_value=StockResult(OUT, "x")), aclose=AsyncMock(), start=AsyncMock()
+            check=AsyncMock(return_value=StockResult(OUT, "x"))
         )
         with patch("notifier.load_config", return_value=cfg), \
-             patch("notifier.Checker", return_value=checker), \
+             patch("notifier.TargetApiChecker", return_value=checker), \
              patch("notifier.install_log_redaction"), \
              patch("notifier.apply_logging_config"), \
              _temp_instance_lock(), \
@@ -910,8 +878,6 @@ async def test_main_shows_one_desktop_popup_per_round():
     assert alerts.await_count == 2
     popup.assert_called_once()
     assert popup.call_args.args[0] == "2 products in stock"
-    # send_alerts must not show its own popup on top of the combined one.
-    assert all(call.kwargs["desktop"] is False for call in alerts.await_args_list)
 
 
 def test_log_rotation_refused_by_windows_keeps_logging_quietly(tmp_path):
@@ -965,79 +931,6 @@ async def test_main_pauses_a_blocked_product_then_resumes():
     assert alerts.await_count == 1  # 'a' was in stock once it was checked again
 
 
-async def test_main_checks_the_browser_before_the_first_round():
-    alerts, checker = await _run_main(_cfg("a"), {"a": [IN]}, [0], rounds=1)
-    checker.start.assert_awaited_once()
-
-
-async def _run_main_with_target(products, **extra_cfg):
-    """One round of main() with fake browser and Target API checkers. Returns both."""
-    def fake(name):
-        async def check(url, **kwargs):
-            return StockResult(StockStatus.OUT_OF_STOCK, f"{name} checked")
-        return MagicMock(
-            check=AsyncMock(side_effect=check), aclose=AsyncMock(), start=AsyncMock(),
-            close=MagicMock(), store_id="1972",
-        )
-
-    browser, target = fake("browser"), fake("api")
-    cfg = {**_cfg(), "products": products, "target_store_id": 1972, **extra_cfg}
-
-    async def stop(seconds):
-        raise _StopLoop
-
-    with patch("notifier.load_config", return_value=cfg), \
-         patch("notifier.Checker", return_value=browser), \
-         patch("notifier.TargetApiChecker", return_value=target) as target_cls, \
-         patch("notifier.install_log_redaction"), \
-         patch("notifier.apply_logging_config"), \
-         _temp_instance_lock(), \
-         patch("notifier.asyncio.sleep", side_effect=stop), pytest.raises(_StopLoop):
-        await main()
-    target_cls.assert_called_once_with(1972, user_agent=None)
-    return browser, target
-
-
-async def test_main_checks_target_products_through_the_api():
-    browser, target = await _run_main_with_target(
-        [{"name": "T", "url": TARGET_URL}, {"name": "S", "url": _url("s")}]
-    )
-    target.check.assert_awaited_once()
-    assert target.check.await_args.args == (TARGET_URL,)
-    browser.check.assert_awaited_once()
-    assert browser.check.await_args.args == (_url("s"),)
-    browser.start.assert_awaited_once()  # another store still needs the browser
-    target.close.assert_called_once()
-
-
-async def test_main_round_limit_covers_target_requests_with_a_short_browser_timeout():
-    # A Target request may take its full request timeout, even when the browser's
-    # attempt timeout is set lower: the round must not be cut off before that.
-    from target_api import DEFAULT_REQUEST_TIMEOUT
-
-    real_run_round = notifier.run_round
-    timeouts = []
-
-    async def capture(products, check_one, timeout):
-        timeouts.append(timeout)
-        return await real_run_round(products, check_one, timeout)
-
-    with patch("notifier.run_round", side_effect=capture):
-        await _run_main_with_target(
-            [{"name": "T", "url": TARGET_URL}],
-            checker_attempt_timeout_seconds=5,
-            checker_max_attempts=1,
-        )
-    assert timeouts and timeouts[0] >= DEFAULT_REQUEST_TIMEOUT
-
-
-async def test_main_does_not_start_the_browser_when_every_product_is_on_target():
-    browser, target = await _run_main_with_target([{"name": "T", "url": TARGET_URL}])
-    browser.start.assert_not_awaited()
-    browser.check.assert_not_awaited()
-    target.check.assert_awaited_once()
-
-
 async def test_main_without_state_file_still_allows_only_one_copy(tmp_path):
     lock_name = str(tmp_path / "notifier")
     with StateLock(lock_name), pytest.raises(StateLockedError):
@@ -1066,7 +959,6 @@ async def test_main_refuses_a_state_file_already_in_use(tmp_path):
     [
         ConfigError("SMTP_PORT must be a whole number"),
         StateLockedError("Another copy"),
-        BrowserUnavailableError("run: python -m playwright install chromium"),
     ],
 )
 def test_cli_shows_user_errors_as_one_line(error, caplog):
@@ -1238,9 +1130,20 @@ def test_email_password_in_config_yml_is_warned_about(tmp_path, caplog):
     assert "hunter2" not in caplog.text
 
 
-def test_non_text_top_level_key_does_not_crash_without_products_list(tmp_path):
-    cfg = _load_yaml_config(tmp_path, "1: x\nold_url: https://www.target.com/p/x\n")
-    assert build_product_list(cfg) == [{"name": "old_url", "url": "https://www.target.com/p/x"}]
+def test_empty_settings_use_their_defaults(tmp_path):
+    # `interval_seconds:` with no value reads as None, which used to crash main().
+    cfg = _load_yaml_config(
+        tmp_path,
+        "interval_seconds:\nstock_notification_cooldown_minutes:\nchecker_max_attempts:\n"
+        "checker_retry_delay_seconds:\nchecker_blocked_retry_delay_seconds:\n"
+        "browser_concurrency:\n",
+    )
+    alerts, _ = asyncio.run(_run_main({**cfg, **_cfg_without_cooldown("a")}, {"a": [IN]}, [0], rounds=1))
+    assert alerts.await_count == 1
+
+
+def test_non_text_top_level_key_does_not_crash(tmp_path):
+    assert build_product_list(_load_yaml_config(tmp_path, "1: x\n")) == []
 
 
 def test_numeric_product_name_becomes_text(tmp_path):
@@ -1308,16 +1211,11 @@ def test_unknown_settings_are_warned_about_with_suggestions(tmp_path, caplog):
     assert "'nmae' in product entry #1" in text and "did you mean 'name'" in text
 
 
-def test_known_settings_and_legacy_product_keys_are_not_warned_about(tmp_path, caplog):
+def test_known_settings_are_not_warned_about(tmp_path, caplog):
     import config as config_module
 
     with caplog.at_level("WARNING"):
-        # Every known setting, without a products list, plus an old-style *_url product.
-        _load_yaml_config(
-            tmp_path,
-            "".join(f"{key}: null\n" for key in config_module.KNOWN_SETTINGS if key != "products")
-            + "walmart_pokemon151_bb_url: https://www.target.com/p/x\n",
-        )
+        _load_yaml_config(tmp_path, "".join(f"{key}: null\n" for key in config_module.KNOWN_SETTINGS))
     assert "Unknown setting" not in caplog.text
 
 
@@ -1325,23 +1223,6 @@ def test_project_config_yml_has_no_unknown_settings(caplog):
     with caplog.at_level("WARNING"):
         load_config()  # the real config.yml in the project folder
     assert "Unknown setting" not in caplog.text
-
-
-def test_legacy_url_key_next_to_a_products_list_is_flagged(tmp_path, caplog):
-    with caplog.at_level("WARNING"):
-        _load_yaml_config(
-            tmp_path,
-            "products:\n  - name: E\n    url: https://www.target.com/p/x\n"
-            "old_item_url: https://www.target.com/p/y\n",
-        )
-    assert "'old_item_url'" in caplog.text and "ignored when a products list" in caplog.text
-
-
-def test_walmart_product_gets_a_reliability_warning(caplog):
-    with caplog.at_level("WARNING"):
-        validate_config({}, [{"name": "W", "url": "https://www.walmart.com/ip/x/123"}])
-    assert "Walmart detection isn't working reliably" in caplog.text
-    assert "isn't a supported store" not in caplog.text
 
 
 def test_parse_args():
@@ -1368,45 +1249,32 @@ def test_render_email_body_keeps_unknown_placeholder():
 
 
 def test_build_product_list_from_products():
-    cfg = {"products": [{"name": "Example", "url": "https://example.com"}]}
-    assert build_product_list(cfg) == [{"name": "Example", "url": "https://example.com"}]
-
-
-def test_build_product_list_fallback_url_keys():
-    cfg = {"first_url": "https://a.example.com", "second_url": "https://b.example.com"}
-    assert build_product_list(cfg) == [
-        {"name": "first_url", "url": "https://a.example.com"},
-        {"name": "second_url", "url": "https://b.example.com"},
-    ]
+    cfg = {"products": [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]}
+    assert build_product_list(cfg) == [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
 
 
 def test_build_product_list_missing_url_is_rejected_by_validation():
-    cfg = {"products": [{"name": "Missing URL"}, {"name": "Valid", "url": "https://example.com"}]}
+    cfg = {"products": [{"name": "Missing URL"}, {"name": "Valid", "url": "https://www.target.com/p/x/-/A-1"}]}
     products = build_product_list(cfg)
     assert products == [
         {"name": "Missing URL", "url": None},
-        {"name": "Valid", "url": "https://example.com"},
+        {"name": "Valid", "url": "https://www.target.com/p/x/-/A-1"},
     ]
     with pytest.raises(ValueError, match="Product entry missing 'url'"):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
 
 def test_build_product_list_rejects_non_mapping_entry():
-    cfg = {"products": ["https://example.com"]}
+    cfg = {"products": ["https://www.target.com/p/x/-/A-1"]}
     with pytest.raises(ValueError, match="must be a mapping"):
         build_product_list(cfg)
-
-
-def test_build_product_list_fallback_ignores_webhook_url():
-    cfg = {"webhook_url": "https://hooks.example.com", "first_url": "https://a.example.com"}
-    assert build_product_list(cfg) == [{"name": "first_url", "url": "https://a.example.com"}]
 
 
 def test_load_config_handles_null_email_section(tmp_path):
     config_file = tmp_path / "config.yml"
     env_file = tmp_path / ".env"
     config_file.write_text(
-        "products:\n  - name: Example\n    url: https://example.com\nemail:\n",
+        "products:\n  - name: Example\n    url: https://www.target.com/p/x/-/A-1\nemail:\n",
         encoding="utf-8",
     )
     env_file.write_text("SMTP_SERVER=smtp.example.com\n", encoding="utf-8")
@@ -1426,54 +1294,47 @@ def test_validate_config_rejects_missing_product_url():
 
 def test_validate_config_rejects_nonpositive_interval():
     cfg = {"interval_seconds": 0}
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError, match="interval_seconds must be a positive integer"):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
 
 def test_validate_config_rejects_negative_cooldown():
     cfg = {"stock_notification_cooldown_minutes": -1}
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError, match="stock_notification_cooldown_minutes must be a non-negative integer"):
-        validate_config(cfg, products)
-
-
-def test_validate_config_rejects_nonpositive_checker_attempt_timeout():
-    cfg = {"checker_attempt_timeout_seconds": 0}
-    products = [{"name": "Example", "url": "https://example.com"}]
-    with pytest.raises(ValueError, match="checker_attempt_timeout_seconds must be a positive integer"):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
 
 def test_validate_config_rejects_nonpositive_browser_concurrency():
     cfg = {"browser_concurrency": 0}
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError, match="browser_concurrency must be a positive integer"):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
 
 def test_validate_config_rejects_email_mapping_type():
     cfg = {"email": "not-a-map"}
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError, match="The 'email' config section must be a mapping"):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
 
 def test_validate_config_rejects_partial_email_settings():
     cfg = {"email": {"smtp_server": "smtp.example.com", "from": "from@example.com", "to": ""}}
-    products = [{"name": "Example", "url": "https://example.com"}]
+    products = [{"name": "Example", "url": "https://www.target.com/p/x/-/A-1"}]
     with pytest.raises(ValueError, match="Email config is incomplete"):
-        validate_config(cfg, products)
+        validate_config(_with_store(cfg), products)
 
 
 def test_load_config(tmp_path):
     config_file = tmp_path / "config.yml"
     config_file.write_text(
-        "products:\n  - name: Example\n    url: https://example.com\n",
+        "products:\n  - name: Example\n    url: https://www.target.com/p/x/-/A-1\n",
         encoding="utf-8",
     )
     cfg = load_config(str(config_file))
-    assert cfg["products"][0]["url"] == "https://example.com"
+    assert cfg["products"][0]["url"] == "https://www.target.com/p/x/-/A-1"
 
 
 def test_load_config_merges_env_settings(tmp_path):
@@ -1481,7 +1342,7 @@ def test_load_config_merges_env_settings(tmp_path):
     env_file = tmp_path / ".env"
 
     config_file.write_text(
-        "products:\n  - name: Example\n    url: https://example.com\n",
+        "products:\n  - name: Example\n    url: https://www.target.com/p/x/-/A-1\n",
         encoding="utf-8",
     )
     env_file.write_text(

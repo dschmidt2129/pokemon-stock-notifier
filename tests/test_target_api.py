@@ -61,7 +61,6 @@ def test_everything_out_of_stock_is_out_of_stock_with_a_summary():
     assert "shipping: out of stock" in result.details
     assert "pickup at Whitehall: unavailable" in result.details
     assert "sold out" in result.details
-    assert result.source == "target_api"
 
 
 @pytest.mark.parametrize("kwargs, channel", [
@@ -78,7 +77,7 @@ def test_any_online_channel_in_stock_is_in_stock(kwargs, channel):
 
 
 def test_shelf_only_stock_is_not_in_stock_but_is_reported():
-    # Can't be ordered online, the same as the browser check's add-to-cart button.
+    # Can't be ordered online.
     result = classify_fulfillment(_payload(in_store="IN_STOCK"))
     assert result.status is StockStatus.OUT_OF_STOCK
     assert "in store at Whitehall: in stock" in result.details
@@ -216,8 +215,10 @@ def test_target_products_need_a_store_id():
     validate_config({"target_store_id": "1972"}, [{"name": "T", "url": URL}])
 
 
-def test_store_id_is_not_needed_without_target_products():
-    validate_config({}, [{"name": "W", "url": "https://www.walmart.com/ip/x/123"}])
+@pytest.mark.parametrize("url", ["https://www.walmart.com/ip/x/123", "https://nottarget.com/p/x/-/A-1"])
+def test_products_on_other_stores_are_rejected(url):
+    with pytest.raises(ConfigError, match="only Target products"):
+        validate_config({"target_store_id": 1972}, [{"name": "W", "url": url}])
 
 
 @pytest.mark.parametrize("store_id", [0, -5, "Whitehall", "", True, 19.72])

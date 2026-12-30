@@ -12,7 +12,6 @@ pause logic deals with it.
 """
 
 import asyncio
-import logging
 
 import requests
 
@@ -25,15 +24,12 @@ from checker import (
 )
 from stores import tcin_from_url
 
-logger = logging.getLogger(__name__)
-
 # The key Target's own web pages send with every API request (it is public: it is in
 # every product page). Not tied to an account.
 TARGET_WEB_API_KEY = "9f36aeafbe60771e321a7cc95a78140772ab3e96"
 FULFILLMENT_URL = (
     "https://redsky.target.com/redsky_aggregations/v1/web/product_fulfillment_v1"
 )
-SOURCE = "target_api"
 DEFAULT_REQUEST_TIMEOUT = 15
 
 # 435 is what PerimeterX answers with; 403/429 are the usual "denied" / "rate limited".
@@ -62,7 +58,7 @@ def classify_fulfillment(payload):
 
     In stock means the item can be ordered online now: shipped, picked up at the store
     or delivered the same day. Stock only on the store's shelf is listed in the details
-    but, like the browser check's add-to-cart button, doesn't count as in stock.
+    but doesn't count as in stock.
     """
     product = ((payload or {}).get("data") or {}).get("product") or {}
     fulfillment = product.get("fulfillment")
@@ -75,7 +71,6 @@ def classify_fulfillment(payload):
             StockStatus.UNKNOWN,
             "Target returned no stock data for this product"
             + (f": {message}" if message else " (is the product number in the url right?)"),
-            source=SOURCE,
         )
 
     online = [("shipping", _status(fulfillment.get("shipping_options")))]
@@ -96,17 +91,15 @@ def classify_fulfillment(payload):
         return StockResult(
             StockStatus.IN_STOCK,
             f"Available to order ({', '.join(orderable)}). {summary}",
-            source=SOURCE,
         )
     if not any(status for _, status in online):
         return StockResult(
             StockStatus.UNKNOWN,
             "Target's stock data had no availability for shipping, pickup or delivery"
             + (f" ({summary})" if summary else ""),
-            source=SOURCE,
         )
     sold_out = " Target lists it as sold out." if fulfillment.get("sold_out") else ""
-    return StockResult(StockStatus.OUT_OF_STOCK, f"{summary}.{sold_out}", source=SOURCE)
+    return StockResult(StockStatus.OUT_OF_STOCK, f"{summary}.{sold_out}")
 
 
 class TargetApiChecker:
@@ -165,16 +158,14 @@ class TargetApiChecker:
     async def check(self, url, max_attempts=3, retry_delay=3, blocked_retry_delay=15):
         """Return a StockResult for the Target product at ``url``.
 
-        Same contract as Checker.check: ``max_attempts`` requests at most, with
-        ``retry_delay`` seconds between them after an error and ``blocked_retry_delay``
-        seconds after a block.
+        Makes ``max_attempts`` requests at most, with ``retry_delay`` seconds between
+        them after an error and ``blocked_retry_delay`` seconds after a block.
         """
         tcin = tcin_from_url(url)
         if not tcin:
             return StockResult(
                 StockStatus.UNKNOWN,
                 "The url has no Target product number (the A-12345678 part at the end)",
-                source=SOURCE,
             )
         payload, failed = await run_attempts(
             lambda: asyncio.to_thread(self.fetch, tcin),
@@ -182,6 +173,5 @@ class TargetApiChecker:
             max_attempts=max_attempts,
             retry_delay=retry_delay,
             blocked_retry_delay=blocked_retry_delay,
-            source=SOURCE,
         )
         return failed if failed is not None else classify_fulfillment(payload)
