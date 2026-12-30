@@ -1,10 +1,11 @@
 # Pokemon Stock Notifier
 
-Python app that polls product pages with a headless Chromium browser (via Playwright) and
-notifies you when an item comes into stock: desktop notification, webhook, and/or email.
+Python app that watches Target products and notifies you when an item comes into stock:
+desktop notification, webhook, and/or email.
 
-Target product pages are the supported provider. Walmart handling exists in the code but is
-**not currently working reliably** (see [Known limitations](#known-limitations)).
+Products are checked through Target's own stock API (the one its product pages load their
+stock from): one small request per product, with a clear answer for shipping, pickup at your
+store and same-day delivery. Other stores aren't supported.
 
 Developed and tested with Python 3.14.
 
@@ -36,108 +37,100 @@ Developed and tested with Python 3.14.
    python -m pip install -r requirements.txt
    ```
 
-3. Download the Chromium browser that Playwright drives. This is a separate step from
-   `pip install`; without it every check fails with "Executable doesn't exist" and no
-   alert is ever sent:
+   On a headless machine (no desktop), also set `notify_desktop: false` in `config.yml`
+   and use a [webhook](#webhook-notifications) or [email](#email-notifications).
 
-   ```bash
-   python -m playwright install chromium
-   ```
-
-   Each Playwright version needs its own Chromium build, so run this with the venv
-   active. If it runs under a different Python, it installs a build this project's
-   Playwright won't use. Run it again after upgrading `playwright`.
-
-4. Edit `config.yml` and list the products to watch, each with a `name` and `url`:
+3. Edit `config.yml` and list the products to watch, each with a `name` and `url`. Also
+   set `target_store_id`, the store whose pickup stock is checked:
+   on target.com use **Find Stores**, open your store's page, and take the number at the
+   end of its address (for example `.../whitehall/1972` is `1972`):
 
    ```yaml
    products:
      - name: "Target Destined Rivals Booster Bundle"
        url: "https://www.target.com/p/.../-/A-94300067"
+   target_store_id: 1972
    interval_seconds: 60
    ```
 
-5. (Optional) Set up a [Discord webhook](#webhook-notifications) and/or [email](#email-notifications),
+   Each `url` must keep the product number at its end (`/-/A-94300067`); that is what
+   the stock API is asked about.
+
+4. (Optional) Set up a [Discord webhook](#webhook-notifications) and/or [email](#email-notifications),
    then [send a test alert](#testing-your-alerts) to check them.
 
-6. Run the notifier (with the venv active):
+5. Run the notifier (with the venv active):
 
    ```bash
    python notifier.py
    ```
 
 The config is validated at startup; a missing or unreadable `config.yml`, a missing product
-`url`, a malformed product entry, an invalid number, a quoted `true`/`false`, or an
+`url`, a product that isn't on target.com, a malformed product entry, an invalid number, a quoted `true`/`false`, or an
 incomplete or invalid email setting (such as a non-numeric `SMTP_PORT` or a misspelled
 `EMAIL_USE_TLS`) stops the program with a one-line error explaining what to fix, instead of
-failing later when an alert is sent. A setting name `config.yml` doesn't recognise (most
+failing later when an alert is sent. A setting left empty (`interval_seconds:`) uses its
+default. A setting name `config.yml` doesn't recognise (most
 likely a typo, such as `notify_dekstop`) is ignored with a startup warning that suggests
 the closest valid name.
 
 ### Running
 
-- Stop the notifier with **Ctrl+C**; it closes the browser and exits quietly.
+- Stop the notifier with **Ctrl+C**; it exits quietly.
 - Only one copy can run per `state_file` (or, with `state_file: ""`, per project folder).
   A second copy exits straight away with an error (two copies would overwrite each other's
   state and send every alert twice). The lock is released when the process ends, even
   after a crash.
-- Chromium is started once at startup. If it can't start (most often because it isn't
-  installed for the current Playwright version), the notifier exits straight away and
-  says to run `python -m playwright install chromium`, instead of reporting every product
-  as `unknown`.
-- The shared Chromium browser is replaced with a fresh one every 4 hours, so a notifier
-  left running for days doesn't slowly grow in memory. Checks in progress finish on the
-  old browser first.
 - A product the retailer blocks (`blocked` on every attempt) is paused for 5 minutes, then
-  10, 20, 40, up to 60 minutes while the blocks continue, since reloading the page from a
+  10, 20, 40, up to 60 minutes while the blocks continue, since asking again from a
   client already flagged as a bot tends to extend the block. It is checked every round
   again as soon as a check gets through. Other products are unaffected.
 - Exit codes: `0` normal end, `1` a [test alert](#testing-your-alerts) failed, `2` a config
-  problem, a second copy, or Chromium can't start, `130` stopped with Ctrl+C.
+  problem or a second copy, `130` stopped with Ctrl+C.
 
 ## Configuration (`config.yml`)
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `products` | (required) | List of products, each a mapping with `name` and `url`. Each `url` must be unique and the full address copied from the browser (starting with `https://`). A product on a store other than Target or Walmart gets a startup warning, since its add-to-cart button won't be recognised. |
+| `products` | (required) | List of products, each a mapping with `name` and `url`. Each `url` must be unique and the full address copied from the browser (starting with `https://`); it must be on target.com and end in the product number (`/-/A-12345678`). |
+| `target_store_id` | (required) | The Target store whose pickup stock is checked, e.g. `1972` (see [Setup](#setup) for finding it). Target's stock API needs a store for every request. |
 | `interval_seconds` | `30` | Seconds to wait between rounds. A round checks every product, so the real time between checks of one product is this plus the round's duration. Very low values make blocking by the retailer more likely. |
 | `interval_jitter_percent` | `15` | Vary each wait randomly by up to this percentage (0–50), so checks don't arrive at perfectly regular times, an easy automation signal. `0` turns it off. |
 | `stock_notification_cooldown_minutes` | `5` | While a product stays in stock, re-send the alert after this many minutes. `0` means alert only once, when the product changes to in stock. |
-| `checker_attempt_timeout_seconds` | `75` | Hard limit for one browser check of one product. The check's own waits (page load, button, Target's loading overlay, click test) add up to about 67 seconds at most; with a lower value they are shortened to fit, so a slow page may come back `unknown` more often. |
-| `checker_max_attempts` | `3` | Browser attempts per product per round before giving up (a crash, timeout or bot-check triggers another attempt). |
+| `checker_max_attempts` | `3` | Attempts per product per round before giving up (a timeout, error or bot-check block triggers another attempt). Each request has a 15-second limit. |
 | `checker_retry_delay_seconds` | `3` | Pause between those attempts after an error. |
-| `checker_blocked_retry_delay_seconds` | `15` | Pause before another attempt after a bot-check page; retrying a challenge within seconds is usually blocked again. |
-| `browser_concurrency` | `2` | How many products are checked at the same time. Each one opens its own browser context and renderer processes, so raise it only after measuring memory use. |
+| `checker_blocked_retry_delay_seconds` | `15` | Pause before another attempt after a bot-check block (a challenge page, or a request Target's bot protection refused); retrying within seconds is usually blocked again. |
+| `browser_concurrency` | `2` | How many products are checked at the same time (the name dates from an older, browser-based checker). More requests at once makes blocking more likely. |
 | `notify_desktop` | `true` | Show a desktop notification. If that fails (e.g. no desktop session), the alert is printed to the console instead. |
 | `webhook_url` | `""` | Leave empty and set `WEBHOOK_URL` in `.env` instead, to keep it private. See [Webhook notifications](#webhook-notifications). |
 | `webhook_format` | `discord` | Payload format for `webhook_url`: `discord`, `slack`, or `json` (generic). Not case-sensitive. |
-| `user_agent` | `""` | User-Agent for the browser. Empty uses a desktop Chrome User-Agent with the installed Chromium's version, so it matches what the browser reports elsewhere. A custom value should claim the same Chrome version, or it is an easy bot signal. |
+| `user_agent` | `""` | User-Agent for the stock API requests. Empty uses a desktop Chrome User-Agent for your OS, with a fixed Chrome version (`_CHROME_MAJOR` in `checker.py`). |
 | `state_file` | `stock_state.json` | Where stock status and alert times are saved so a restart doesn't re-alert (see [Stock results](#stock-results)). `""` disables saving. The file is git-ignored. Only one running notifier can use a state file at a time (see [Running](#running)). |
-| `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. At `INFO` each check is one line; `DEBUG` adds the checker's step-by-step detail (buttons found, click test, timings) for diagnosing detection problems. It applies to the notifier's own messages; other libraries stay at `INFO` so their internals don't bury that detail. |
+| `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. At `INFO` each check is one line; `DEBUG` adds detail such as retry waits. It applies to the notifier's own messages; other libraries stay at `INFO` so their internals don't bury that detail. |
 | `log_file` | `notifier.log` | Also write the log to this file, rotated at about 1 MB with 3 old copies kept (`notifier.log.1` …). `""` logs to the console only. A file that can't be written (e.g. its folder doesn't exist) is reported at startup. Git-ignored; webhook URLs are masked in it too. On Windows the file can't be rotated while another program has it open (e.g. `Get-Content notifier.log -Wait`); rotation is then postponed, with a note in the file, and retried every minute. |
 
 `config.yml`, `.env` and a relative `state_file` are always looked up in the project folder
 (next to `notifier.py`), so the notifier can be started from any folder, a scheduled task
 or a shortcut.
 
-`check_delay_seconds`, from older versions, never had any effect and has been removed; if
-it's still in your `config.yml`, a warning at startup says it can be deleted.
-
-Old-style configs without a `products` list still work: every top-level key ending in `_url`
-(for example `walmart_pokemon151_bb_url`), except `webhook_url`, is treated as a product
-named after the key.
+`check_delay_seconds` and `checker_attempt_timeout_seconds`, from older versions, no longer
+have any effect; if one is still in your `config.yml`, a warning at startup says it can be
+deleted.
 
 ## Stock results
 
 Each check produces one of four results:
 
-- `in_stock`: an add-to-cart button was found and is usable. This triggers an alert.
-- `out_of_stock`: the button is disabled, hidden or labelled as out of stock, or the page has
-  no add-to-cart button and says "out of stock" / "sold out".
-- `unknown`: the result could not be determined (no button and no clear message, the click
-  test failed for an unrelated reason, or every attempt errored).
+- `in_stock`: the stock API says the item can be ordered now by shipping, pickup at your
+  store or same-day delivery (stock only on the store's shelf doesn't count, but is listed
+  in the details). This triggers an alert.
+- `out_of_stock`: none of those can be ordered (the details list each one's status).
+  Products sold only through a drawing ("Enter the drawing") show as out of stock.
+- `unknown`: the result could not be determined (the API had no stock data for the product,
+  or every attempt errored).
 - `blocked`: the retailer showed a bot-check / challenge page, or refused the request (HTTP
-  403 access denied or 429 too many requests), on every attempt.
+  403 access denied, 429 too many requests, or Target's 435 bot-protection block), on every
+  attempt.
 
 `unknown` and `blocked` do not change the remembered stock state, so they never cause an
 alert or suppress the next one.
@@ -271,24 +264,13 @@ python -m pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-`requirements-dev.txt` adds `pytest`, `pytest-asyncio` (needed for the async checker tests)
+`requirements-dev.txt` adds `pytest`, `pytest-asyncio` (needed for the async tests)
 and `pytest-cov` (`setup.cfg` turns on a coverage report for every run).
 
 ## Known limitations
 
-- **Walmart** URLs are not currently detected reliably because of how Walmart loads its
-  pages; their entries in `config.yml` are commented out until that is fixed. A Walmart
-  product that is enabled gets a warning at startup.
-- Detection relies on heuristics: known add-to-cart button selectors and out-of-stock phrases
-  in `checker.py`. Retailers change their pages, so these may need updating; the checker logs
-  the button attributes it finds when no known selector matches (as a warning the first
-  time for each product, then at DEBUG level until the button is found again, so a product
-  page that never shows the button doesn't warn every round).
-- To decide whether the add-to-cart button is usable, the checker runs a **trial click**:
-  every check a real click makes (visible, enabled, not covered by an overlay) without
-  actually clicking, so nothing is ever added to a cart.
-- The checker reduces obvious automation signals (it uses `playwright-stealth`, hides the
-  `navigator.webdriver` flag, sends a User-Agent matching the real browser version and your
-  OS, and varies the time between rounds) but does not solve CAPTCHAs or other challenges.
-  When a challenge page such as "Robot or human?" is detected, the result is `blocked`. A
-  "protected by reCAPTCHA" notice on a normal page doesn't count.
+- **Target's bot protection** (PerimeterX) refuses some stock API requests with HTTP 435,
+  more of them the more often you check: in testing, a burst of a few dozen requests in a
+  few minutes got every request blocked for a while. Blocked checks are retried after
+  `checker_blocked_retry_delay_seconds`, and a product blocked every attempt is paused (see
+  [Running](#running)). If many checks come back `blocked`, raise `interval_seconds`.

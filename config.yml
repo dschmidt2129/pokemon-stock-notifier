@@ -1,23 +1,16 @@
 products:
-  # todo: work on Walmart links, they are not working currently due to the way Walmart loads their pages. The links below are commented out until this is fixed.
-  # todo: need to update the links for walmart
-  # - name: "Walmart Destined Rivals Booster Bundle"
-  #   url: "https://www.walmart.com/ip/Pokemon-TCG-Scarlet-Violet-Destined-Rivals-Booster-Bundle-6-Packs/16019713971?conditionGroupCode=4&filters=%5B%7B%22intent%22%3A%22retailer%22%2C%22values%22%3A%5B%22Walmart%22%5D%7D%5D&classType=REGULAR&from=/search"
-  # - name: "Walmart Destined Rivals Booster Pack"
-  #   url: "https://www.walmart.com/ip/Pokemon-TCG-Scarlet-Violet-Destined-Rivals-Blister-Booster-Pack-10-Cards/16034470614?conditionGroupCode=4&filters=%5B%7B%22intent%22%3A%22retailer%22%2C%22values%22%3A%5B%22Walmart%22%5D%7D%5D&classType=REGULAR&from=/search"
- 
   # Destined Rivals
   - name: "Target Destined Rivals 3 Pack Blister"
     url: "https://www.target.com/p/pok-233-mon-trading-card-game-scarlet-38-violet-8212-destined-rivals-three-booster-blister-kangaskhan/-/A-94300082"
   - name: "Target Destined Rivals Booster Bundle"
     url: "https://www.target.com/p/pok-233-mon-trading-card-game-scarlet-38-violet-8212-destined-rivals-booster-bundle/-/A-94300067"
   # Twilight Masquerade
-  - name: "Target Twilight Masquerade ETB"
-    url: "https://www.target.com/p/pok-233-mon-trading-card-game-scarlet-38-violet-8212-twilight-masquerade-elite-trainer-box/-/A-91619960"
-  - name: "Target Twilight Masquerade Booster Bundle"
-    url: "https://www.target.com/p/pok-233-mon-trading-card-game-scarlet-38-violet-8212-twilight-masquerade-booster-bundle/-/A-91619954"
-  - name: "Target Twilight Masquerade 3 Pack Blister"
-    url: "https://www.target.com/p/pok-233-mon-trading-card-game-scarlet-38-violet-8212-twilight-masquerade-three-booster-blister-revavroom/-/A-91619920"  
+  # - name: "Target Twilight Masquerade ETB"
+  #   url: "https://www.target.com/p/pok-233-mon-trading-card-game-scarlet-38-violet-8212-twilight-masquerade-elite-trainer-box/-/A-91619960"
+  # - name: "Target Twilight Masquerade Booster Bundle"
+  #   url: "https://www.target.com/p/pok-233-mon-trading-card-game-scarlet-38-violet-8212-twilight-masquerade-booster-bundle/-/A-91619954"
+  # - name: "Target Twilight Masquerade 3 Pack Blister"
+  #   url: "https://www.target.com/p/pok-233-mon-trading-card-game-scarlet-38-violet-8212-twilight-masquerade-three-booster-blister-revavroom/-/A-91619920"  
   # Chaos Rising
   - name: "Target Chaos Rising ETB"
     url: "https://www.target.com/p/pok-233-mon-trading-card-game-mega-evolution-chaos-rising-elite-trainer-box/-/A-95267143"
@@ -45,8 +38,29 @@ products:
     url: "https://www.target.com/p/pok-233-mon-trading-card-game-first-partner-illustration-collection-series-1/-/A-95225595"
   - name: "Target First Partner Illustration Collection Series 3"
     url: "https://www.target.com/p/pok-233-mon-trading-card-game-first-partner-illustration-collection-8212-series-3/-/A-1011960739"
+    # 30th Anniversary Collection
+  - name: "Target 30th Anniversary Binder Collection"
+    url: "https://www.target.com/p/pok-233-mon-trading-card-game-30th-celebration-binder-collection/-/A-1010892074"
+  - name: "Target 30th Anniversary MewTwo Figure Collection"
+    url: "https://www.target.com/p/pok-233-mon-trading-card-game-30th-celebration-figure-collection-mewtwo/-/A-1012850573"
+  - name: "Target 30th Anniversary Mew Figure Collection"
+    url: "https://www.target.com/p/pok-233-mon-trading-card-game-30th-celebration-figure-collection-mew/-/A-1012793603"
+  - name: "Target 30th Anniversary Ditto Premium Collection"
+    url: "https://www.target.com/p/pok-233-mon-trading-card-game-30th-celebration-ditto-premium-collection/-/A-1012663804"
+  - name: "Target 30th Anniversary Booster Bundle"
+    url: "https://www.target.com/p/pok-233-mon-trading-card-game-30th-celebration-booster-bundle-box/-/A-1011407490"
+  - name: "Target 30th Anniversary Greninja or Sylveon Tin"
+    url: "https://www.target.com/p/pok-233-mon-trading-card-game-30th-celebration-tin-sylveon-or-greninja-styles-may-vary/-/A-1010892069"
+    # Delta Reign
+  - name: "Target Delta Reign Elite Trainer Box"
+    url: "https://www.target.com/p/pok-233-mon-trading-card-game-mega-evolution-8212-delta-reign-elite-trainer-box/-/A-1012793604"
+  - name: "Target Delta Reign Booster Bundle"
+    url: "https://www.target.com/p/pok-233-mon-trading-card-game-mega-evolution-8212-delta-reign-booster-bundle/-/A-1013166578"
+  - name: "Target Delta Reign 3 Pack Blister"
+    url: "https://www.target.com/p/pok-233-mon-trading-card-game-mega-evolution-8212-delta-reign-three-booster-blister/-/A-1013166573"
   # - name: "Target Test Product"
   #   url: "https://www.target.com/p/pokemon-scarlet-violet-destined-rivals-build-battle-box/-/A-1003610291#lnk=sametab"
+target_store_id: 1978  # Target store for pickup stock (Graceland, Clintonville); the number at the end of the store's page on target.com
 interval_seconds: 60  # pause after each round of checks; lower values raise the risk of being blocked
 notify_desktop: true
 # state_file: "stock_state.json"  # default; remembers stock/alerts across restarts ("" disables)

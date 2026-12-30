@@ -215,22 +215,6 @@ def _redact_record(record, secrets):
         )
 
 
-class SecretRedactingFilter(logging.Filter):
-    """Logging filter that masks webhook URLs in messages and tracebacks.
-
-    For attaching to a specific handler. The notifier itself uses
-    install_log_redaction, which covers every handler, including ones added later.
-    """
-
-    def __init__(self, secrets=()):
-        super().__init__()
-        self.secrets = [s for s in secrets if s]
-
-    def filter(self, record):
-        _redact_record(record, self.secrets)
-        return True
-
-
 # Secrets masked by the installed record factory, and the factory it wraps.
 _redacted_secrets = []
 _wrapped_record_factory = None

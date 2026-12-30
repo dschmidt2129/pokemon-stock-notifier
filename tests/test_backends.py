@@ -4,7 +4,6 @@ import pytest
 import requests
 
 from backends import (
-    SecretRedactingFilter,
     allow_webhook_retry_waits,
     build_webhook_payload,
     install_log_redaction,
@@ -134,14 +133,20 @@ def test_failed_webhook_log_never_contains_the_url(caplog):
     assert "<webhook" in caplog.text
 
 
-def _capturing_logger(name, secrets=()):
-    """A logger writing to a StringIO through a handler that has the redaction filter."""
+@pytest.fixture
+def redaction():
+    """install_log_redaction, undone after the test."""
+    yield install_log_redaction
+    uninstall_log_redaction()
+
+
+def _capturing_logger(name):
+    """A logger writing to a StringIO."""
     import io
     import logging
 
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
-    handler.addFilter(SecretRedactingFilter(secrets))
     logger = logging.getLogger(name)
     logger.handlers = [handler]
     logger.setLevel(logging.DEBUG)
@@ -149,7 +154,8 @@ def _capturing_logger(name, secrets=()):
     return logger, stream
 
 
-def test_redaction_filter_masks_urllib3_style_debug_line():
+def test_redaction_masks_urllib3_style_debug_line(redaction):
+    redaction()
     # urllib3.connectionpool logs request lines like this at DEBUG level.
     logger, stream = _capturing_logger("test.urllib3.connectionpool")
     logger.debug('%s://%s:%s "%s %s %s" %s %s', "https", "discord.com", 443, "POST",
@@ -160,9 +166,10 @@ def test_redaction_filter_masks_urllib3_style_debug_line():
     assert "discord.com:443" in output  # the rest of the line is kept
 
 
-def test_redaction_filter_masks_configured_url_and_tracebacks():
+def test_redaction_masks_configured_url_and_tracebacks(redaction):
     secret = "https://example.com/my-private-hook/abc123"
-    logger, stream = _capturing_logger("test.redaction.traceback", secrets=[secret])
+    redaction([secret])
+    logger, stream = _capturing_logger("test.redaction.traceback")
     try:
         raise RuntimeError(f"failed posting to {secret}")
     except RuntimeError:

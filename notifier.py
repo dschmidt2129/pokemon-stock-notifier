@@ -18,13 +18,7 @@ from backends import (
     notify_webhook,
     stop_webhook_retry_waits,
 )
-from checker import (
-    DEFAULT_ATTEMPT_TIMEOUT,
-    DEFAULT_BLOCKED_RETRY_DELAY,
-    BrowserUnavailableError,
-    Checker,
-    StockStatus,
-)
+from checker import DEFAULT_BLOCKED_RETRY_DELAY, StockStatus
 from config import (
     DEFAULT_LOG_FILE,
     DEFAULT_STATE_FILE,
@@ -35,6 +29,7 @@ from config import (
     validate_config,
 )
 from state import StateLock, StateLockedError, load_state, save_state
+from target_api import DEFAULT_REQUEST_TIMEOUT, TargetApiChecker
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +218,6 @@ async def send_alerts(
     name,
     url,
     details,
-    desktop=False,
     webhook_url="",
     webhook_format="discord",
     email_cfg=None,
@@ -233,7 +227,7 @@ async def send_alerts(
     """Send the in-stock alert for one product.
 
     ``webhook_lock`` (an asyncio.Lock shared by every alert of a run) makes webhook
-    posts go out one at a time while desktop and email stay concurrent. Discord accepts
+    posts go out one at a time while emails stay concurrent. Discord accepts
     only a few messages per webhook every couple of seconds: posted all at once, a burst
     of restocks gets rate-limited, every request waits the same retry delay and they
     collide again until they give up. One at a time, each one waits its turn instead.
@@ -241,9 +235,7 @@ async def send_alerts(
     The webhook (Discord by default) is the primary remote channel; email is the
     fallback, sent only if the webhook fails, or if no webhook is configured.
 
-    The desktop notification is started in the background and *not* awaited: plyer
-    holds its thread for the notification's 10-second display time, and waiting for it
-    would delay every following product's Discord/email alert by 10 seconds.
+    The desktop popup is not sent here: main() shows one for the whole round.
 
     Returns True if the alert was delivered. When a webhook or email is configured,
     that means one of them succeeded (the desktop popup alone doesn't count, since
@@ -253,8 +245,6 @@ async def send_alerts(
     """
     title = f"{name} In Stock"
     message = f"{details} -- {url}"
-    if desktop:
-        _show_desktop_popup(title, message)
 
     if not webhook_url and not email_enabled:
         return True
@@ -310,7 +300,9 @@ def _start_background(awaitable):
 
 
 def _show_desktop_popup(title, message):
-    """Show a desktop notification in the background (never awaited; see send_alerts)."""
+    """Show a desktop notification in the background. Never awaited: plyer holds its
+    thread for the notification's 10-second display time, which would delay the
+    Discord/email alerts."""
     _start_background(
         asyncio.get_running_loop().run_in_executor(
             _get_desktop_executor(), notify_desktop, title, message
@@ -540,12 +532,8 @@ async def main():
 
     cooldown_minutes = cfg.get("stock_notification_cooldown_minutes", 5)
     cooldown_seconds = cooldown_minutes * 60
-    checker_attempt_timeout = cfg.get("checker_attempt_timeout_seconds", DEFAULT_ATTEMPT_TIMEOUT)
     browser_concurrency = cfg.get("browser_concurrency", 2)
-    checker = Checker(
-        user_agent=cfg.get("user_agent"),
-        attempt_timeout_seconds=checker_attempt_timeout,
-    )
+    checker = TargetApiChecker(cfg["target_store_id"], user_agent=cfg.get("user_agent"))
     # Restore what was in stock and when it was last alerted, so a restart doesn't
     # re-alert everything that is in stock (an empty state_file disables this).
     state_file = cfg.get("state_file", DEFAULT_STATE_FILE)
@@ -561,20 +549,23 @@ async def main():
     logger.info("Starting notifier for %s products (every %ss)", len(products), interval)
     for product in products:
         logger.info(" - %s: %s", product["name"], product["url"])
+    logger.info(
+        "Products are checked through Target's stock API (pickup store %s)", checker.store_id
+    )
 
     max_concurrent = min(len(products), browser_concurrency)
     semaphore = asyncio.Semaphore(max_concurrent)
 
     # Size the round cap from the worst case: every product exhausting all retries
-    # (each attempt is already hard-capped by checker_attempt_timeout), run in
-    # batches of max_concurrent, plus a little slack for context setup/teardown.
+    # (each attempt is already capped by its request timeout), run in batches of
+    # max_concurrent, plus a little slack.
     max_attempts = cfg.get("checker_max_attempts", 3)
     retry_delay = cfg.get("checker_retry_delay_seconds", 3)
     blocked_retry_delay = cfg.get(
         "checker_blocked_retry_delay_seconds", DEFAULT_BLOCKED_RETRY_DELAY
     )
     worst_case_per_check = (
-        max_attempts * checker_attempt_timeout
+        max_attempts * DEFAULT_REQUEST_TIMEOUT
         + (max_attempts - 1) * max(retry_delay, blocked_retry_delay)
     )
     batches = math.ceil(len(products) / max_concurrent)
@@ -603,7 +594,6 @@ async def main():
                 name=product["name"],
                 url=product["url"],
                 details=result.details,
-                desktop=False,  # one combined popup per round instead (see the loop)
                 webhook_url=webhook,
                 webhook_format=webhook_format,
                 email_cfg=email_cfg,
@@ -627,9 +617,6 @@ async def main():
     state_lock = StateLock(lock_target).acquire()
     allow_webhook_retry_waits()
     try:
-        # Fail now, with instructions, if Chromium can't start (e.g. not installed),
-        # instead of reporting every product as "unknown" every round.
-        await checker.start()
         last_in_stock, last_notification_time = load_state(state_file, urls)
         saved_state = (dict(last_in_stock), dict(last_notification_time))
 
@@ -748,7 +735,7 @@ async def main():
         # a minute (Python waits for its worker thread).
         stop_webhook_retry_waits()
         _shutdown_desktop_notifications()
-        await checker.aclose()
+        checker.close()
         if state_lock is not None:
             state_lock.release()
 
@@ -767,7 +754,7 @@ def cli(argv=None):
             return 0 if asyncio.run(run_test_alert()) else 1
         asyncio.run(main())
         return 0
-    except (ConfigError, StateLockedError, BrowserUnavailableError) as exc:
+    except (ConfigError, StateLockedError) as exc:
         logger.error("%s", exc)
         return 2
     except KeyboardInterrupt:
